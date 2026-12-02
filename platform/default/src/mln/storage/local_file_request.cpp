@@ -24,9 +24,14 @@ void requestLocalFile(const std::string& path,
     const bool notFound = status.type() == std::filesystem::file_type::not_found;
     const bool isDirectory = std::filesystem::is_directory(status);
 
-    if (notFound || isDirectory) {
+    if (notFound) {
+        Log::Info(Event::HttpRequest, "Cannot find file resource, url=" + path);
+        response.error = std::make_unique<Response::Error>(Response::Error::Reason::NotFound,
+                                                           std::string("Cannot find file ") + path);
+    } else if (isDirectory) {
         Log::Info(Event::HttpRequest, "File resource is directory, url=" + path);
-        response.error = std::make_unique<Response::Error>(Response::Error::Reason::NotFound);
+        response.error = std::make_unique<Response::Error>(Response::Error::Reason::NotFound,
+                                                           std::string("Cannot read directory ") + path);
     } else {
         auto data = util::readFile(path, dataRange);
         if (!data) {

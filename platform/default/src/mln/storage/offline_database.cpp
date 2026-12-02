@@ -119,7 +119,7 @@ bool OfflineDatabase::disabled() {
     }
 
     auto regions = listRegions();
-    return !(regions && !regions.value().empty());
+    return !regions || regions.value().empty();
 }
 
 void OfflineDatabase::handleError(const mapbox::sqlite::Exception& ex, const char* action) {
@@ -286,7 +286,7 @@ void OfflineDatabase::vacuum() {
     db->exec("PRAGMA optimize");
 }
 
-void OfflineDatabase::checkFlags() {
+void OfflineDatabase::checkFlags() const {
     if (readOnly) {
         throw std::runtime_error("Cannot modify database in read-only mode");
     }

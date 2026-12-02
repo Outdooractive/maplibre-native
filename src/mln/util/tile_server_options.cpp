@@ -203,7 +203,7 @@ bool TileServerOptions::useWalJournal() const {
     return impl_->useWalJournal;
 }
 
-const std::vector<mln::util::DefaultStyle> TileServerOptions::defaultStyles() const {
+std::vector<mln::util::DefaultStyle> TileServerOptions::defaultStyles() const {
     return impl_->defaultStyles;
 }
 

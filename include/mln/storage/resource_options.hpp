@@ -1,9 +1,10 @@
 #pragma once
 
+#include <mln/util/tile_server_options.hpp>
+
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <mln/util/tile_server_options.hpp>
 
 namespace mln {
 
@@ -19,7 +20,7 @@ public:
     ~ResourceOptions();
 
     ResourceOptions(ResourceOptions&&) noexcept;
-    ResourceOptions& operator=(const ResourceOptions& options);
+    ResourceOptions& operator=(const ResourceOptions& other);
     ResourceOptions& operator=(ResourceOptions&& options);
 
     ResourceOptions clone() const;
@@ -53,7 +54,7 @@ public:
      *
      * @return const TileServerOptions tile server options.
      */
-    const TileServerOptions tileServerOptions() const;
+    TileServerOptions tileServerOptions() const;
 
     /**
      * @brief Sets the cache path.
@@ -87,7 +88,7 @@ public:
     const std::string& assetPath() const;
 
     /**
-     * @brief Sets the maximum cache size.
+     * @brief Sets the maximum ambient cache size
      *
      * @param size Cache maximum size (number of resources).
      * @return reference to ResourceOptions for chaining options together.

@@ -122,7 +122,7 @@ private:
     void cleanup();
     bool disabled();
     void vacuum();
-    void checkFlags();
+    void checkFlags() const;
 
     mapbox::sqlite::Statement& getStatement(const char*);
 
