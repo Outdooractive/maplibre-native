@@ -56,6 +56,10 @@ private:
     OfflineRegionStatus status;
     std::unique_ptr<OfflineRegionObserver> observer;
 
+    /// Whether this download is refreshing the region: stored resources are fetched again and
+    /// overwritten in place instead of being skipped.
+    bool refreshing = false;
+
     std::list<std::unique_ptr<AsyncRequest>> requests;
     std::set<std::string> requiredSourceURLs;
     std::deque<Resource> resourcesRemaining;

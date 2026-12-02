@@ -144,6 +144,14 @@ public:
         callback(db->invalidateRegion(regionID));
     }
 
+    void refreshRegion(int64_t regionID,
+                       const OfflineRegionDefinition& definition,
+                       const std::function<void(std::exception_ptr)>& callback) {
+        // Drop the cached download so the next activation reads the new definition and the marker.
+        downloads.erase(regionID);
+        callback(db->refreshRegion(regionID, definition));
+    }
+
     void setRegionObserver(int64_t regionID, std::unique_ptr<OfflineRegionObserver> observer) {
         if (auto download = getDownload(regionID)) {
             download.value()->setObserver(std::move(observer));
@@ -336,6 +344,15 @@ void DatabaseFileSource::deleteOfflineRegion(const OfflineRegion& region,
 void DatabaseFileSource::invalidateOfflineRegion(const OfflineRegion& region,
                                                  std::function<void(std::exception_ptr)> callback) {
     impl->actor().invoke(&DatabaseFileSourceThread::invalidateRegion, region.getID(), std::move(callback));
+}
+
+void DatabaseFileSource::refreshOfflineRegion(const OfflineRegion& region,
+                                              const OfflineRegionDefinition& definition,
+                                              std::function<void(std::exception_ptr)> callback) {
+    impl->actor().invoke(&DatabaseFileSourceThread::refreshRegion,
+                         region.getID(),
+                         definition,
+                         std::move(callback));
 }
 
 void DatabaseFileSource::setOfflineRegionObserver(const OfflineRegion& region,

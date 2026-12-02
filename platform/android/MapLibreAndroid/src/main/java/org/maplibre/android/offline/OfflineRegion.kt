@@ -142,6 +142,25 @@ class OfflineRegion @Keep private constructor(offlineRegionPtr: Long, fileSource
     }
 
     /**
+     * This callback receives an asynchronous response containing a notification when
+     * an offline region has been refreshed, or a [String] error message otherwise.
+     */
+    @Keep
+    interface OfflineRegionRefreshCallback {
+        /**
+         * Receives the refresh notification
+         */
+        fun onRefresh()
+
+        /**
+         * Receives the error message
+         *
+         * @param error the error message
+         */
+        fun onError(error: String)
+    }
+
+    /**
      * This callback receives an asynchronous response containing the newly update
      * OfflineMetadata in the database, or an error message otherwise.
      */
@@ -369,6 +388,40 @@ class OfflineRegion @Keep private constructor(offlineRegionPtr: Long, fileSource
     }
 
     /**
+     * Refresh the region: point it at [styleURL] and download its resources again, overwriting
+     * them in place.
+     *
+     * Unlike [invalidate], the stored resources are never marked unusable. The region stays
+     * readable offline while the refresh runs, and an interrupted refresh leaves a mix of old and
+     * new resources. Resources are requested conditionally, so unchanged ones cost a 304 response
+     * and no bytes.
+     *
+     * The refresh runs when the download state is set to active.
+     *
+     * @param styleURL the style the region should be refreshed with, usually the current
+     * style generation, which may add sources the region never downloaded
+     * @param callback the callback to be invoked
+     */
+    fun refresh(styleURL: String, callback: OfflineRegionRefreshCallback?) {
+        fileSource.activate()
+        refreshOfflineRegion(styleURL, object : OfflineRegionRefreshCallback {
+            override fun onRefresh() {
+                handler.post {
+                    fileSource.deactivate()
+                    callback?.onRefresh()
+                }
+            }
+
+            override fun onError(message: String) {
+                handler.post {
+                    fileSource.deactivate()
+                    callback?.onError(message)
+                }
+            }
+        })
+    }
+
+    /**
      * Update an offline region metadata from the database.
      *
      *
@@ -423,6 +476,9 @@ class OfflineRegion @Keep private constructor(offlineRegionPtr: Long, fileSource
 
     @Keep
     private external fun invalidateOfflineRegion(callback: OfflineRegionInvalidateCallback)
+
+    @Keep
+    private external fun refreshOfflineRegion(styleURL: String, callback: OfflineRegionRefreshCallback)
 
     companion object {
         //

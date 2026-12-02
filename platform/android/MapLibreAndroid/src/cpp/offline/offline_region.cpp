@@ -145,6 +145,34 @@ void OfflineRegion::invalidateOfflineRegion(jni::JNIEnv& env_,
                                         });
 }
 
+void OfflineRegion::refreshOfflineRegion(jni::JNIEnv& env_,
+                                         const jni::String& styleURL_,
+                                         const jni::Object<OfflineRegionRefreshCallback>& callback_) {
+    auto globalCallback = jni::NewGlobal<jni::EnvAttachingDeleter>(env_, callback_);
+
+    // Keep the region's bounds, zooms and pixel ratio; only the style generation changes.
+    auto definition = region->getDefinition();
+    std::string styleURL = jni::Make<std::string>(env_, styleURL_);
+    std::visit([&](auto& value) { value.styleURL = styleURL; }, definition);
+
+    fileSource->refreshOfflineRegion(
+        *region,
+        definition,
+        [
+            // Ensure the object is not gc'd in the meanwhile
+            callback = std::make_shared<decltype(globalCallback)>(
+                std::move(globalCallback))](std::exception_ptr error) mutable {
+            // Reattach, the callback comes from a different thread
+            android::UniqueEnv env = android::AttachEnv();
+
+            if (error) {
+                OfflineRegionRefreshCallback::onError(*env, *callback, error);
+            } else {
+                OfflineRegionRefreshCallback::onRefresh(*env, *callback);
+            }
+        });
+}
+
 void OfflineRegion::updateOfflineRegionMetadata(jni::JNIEnv& env_,
                                                 const jni::Array<jni::jbyte>& jMetadata,
                                                 const jni::Object<OfflineRegionUpdateMetadataCallback>& callback_) {
@@ -222,6 +250,7 @@ void OfflineRegion::registerNative(jni::JNIEnv& env) {
     jni::Class<OfflineRegionDeleteCallback>::Singleton(env);
     jni::Class<OfflineRegionUpdateMetadataCallback>::Singleton(env);
     jni::Class<OfflineRegionInvalidateCallback>::Singleton(env);
+    jni::Class<OfflineRegionRefreshCallback>::Singleton(env);
 
     static auto& javaClass = jni::Class<OfflineRegion>::Singleton(env);
 
@@ -239,6 +268,7 @@ void OfflineRegion::registerNative(jni::JNIEnv& env) {
         METHOD(&OfflineRegion::getOfflineRegionStatus, "getOfflineRegionStatus"),
         METHOD(&OfflineRegion::deleteOfflineRegion, "deleteOfflineRegion"),
         METHOD(&OfflineRegion::invalidateOfflineRegion, "invalidateOfflineRegion"),
+        METHOD(&OfflineRegion::refreshOfflineRegion, "refreshOfflineRegion"),
         METHOD(&OfflineRegion::updateOfflineRegionMetadata, "updateOfflineRegionMetadata"));
 }
 
@@ -288,6 +318,25 @@ void OfflineRegion::OfflineRegionDeleteCallback::onDelete(
 }
 
 // OfflineRegionUpdateMetadataCallback //
+
+void OfflineRegion::OfflineRegionRefreshCallback::onError(
+    jni::JNIEnv& env,
+    const jni::Object<OfflineRegion::OfflineRegionRefreshCallback>& callback,
+    std::exception_ptr error) {
+    static auto& javaClass = jni::Class<OfflineRegion::OfflineRegionRefreshCallback>::Singleton(env);
+    static auto method = javaClass.GetMethod<void(jni::String)>(env, "onError");
+
+    callback.Call(env, method, jni::Make<jni::String>(env, mln::util::toString(error)));
+}
+
+void OfflineRegion::OfflineRegionRefreshCallback::onRefresh(
+    jni::JNIEnv& env,
+    const jni::Object<OfflineRegion::OfflineRegionRefreshCallback>& callback) {
+    static auto& javaClass = jni::Class<OfflineRegion::OfflineRegionRefreshCallback>::Singleton(env);
+    static auto method = javaClass.GetMethod<void()>(env, "onRefresh");
+
+    callback.Call(env, method);
+}
 
 void OfflineRegion::OfflineRegionUpdateMetadataCallback::onError(
     jni::JNIEnv& env,

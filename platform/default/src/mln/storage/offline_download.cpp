@@ -105,6 +105,7 @@ OfflineDownload::OfflineDownload(int64_t id_,
       definition(std::move(definition_)),
       offlineDatabase(offlineDatabase_),
       onlineFileSource(onlineFileSource_) {
+    refreshing = offlineDatabase.getRegionRefresh(id);
     setObserver(nullptr);
 }
 
@@ -401,6 +402,12 @@ void OfflineDownload::continueDownload() {
         if (!flushResourcesBuffer()) return;
         if (status.complete()) {
             markPendingUsedResources();
+
+            if (refreshing) {
+                offlineDatabase.clearRegionRefresh(id);
+                refreshing = false;
+            }
+
             setState(OfflineRegionDownloadState::Inactive);
             return;
         }
@@ -493,7 +500,25 @@ void OfflineDownload::ensureResource(Resource&& resource, std::function<void(Res
             return result;
         };
 
-        std::optional<int64_t> offlineResponse = getResourceSizeInDatabase();
+        // While refreshing, a stored resource is fetched again and overwritten in place. Its
+        // validators make the request conditional, so an unchanged resource costs a 304 and no
+        // bytes, and the stored copy stays readable throughout.
+        std::optional<std::pair<Response, uint64_t>> storedResource;
+        Resource request = resource;
+        if (refreshing) {
+            storedResource = offlineDatabase.getRegionResource(resource);
+            if (storedResource) {
+                const auto& stored = storedResource->first;
+                if (stored.etag) {
+                    request.priorEtag = stored.etag;
+                } else if (stored.modified) {
+                    request.priorModified = stored.modified;
+                }
+            }
+        }
+
+        std::optional<int64_t> offlineResponse =
+            storedResource ? std::nullopt : getResourceSizeInDatabase();
         if (offlineResponse) {
             assert(!resourcesToBeMarkedAsUsed.empty());
             status.completedResourceCount++;
@@ -509,7 +534,7 @@ void OfflineDownload::ensureResource(Resource&& resource, std::function<void(Res
         }
 
         auto fileRequestsIt = requests.insert(requests.begin(), nullptr);
-        *fileRequestsIt = onlineFileSource.request(resource, [=, this](const Response& onlineResponse) {
+        *fileRequestsIt = onlineFileSource.request(request, [=, this](const Response& onlineResponse) {
             if (onlineResponse.error) {
                 observer->responseError(*onlineResponse.error);
                 if (onlineResponse.error->reason == Response::Error::Reason::NotFound) {
@@ -523,6 +548,26 @@ void OfflineDownload::ensureResource(Resource&& resource, std::function<void(Res
             }
 
             requests.erase(fileRequestsIt);
+
+            if (onlineResponse.notModified && storedResource) {
+                // Unchanged on the server: keep the stored copy and count it as complete.
+                const Response& stored = storedResource->first;
+                if (callback) {
+                    callback(stored);
+                }
+
+                resourcesToBeMarkedAsUsed.emplace_back(resource);
+                status.completedResourceCount++;
+                status.completedResourceSize += storedResource->second;
+                if (resourceKind == Resource::Kind::Tile) {
+                    status.completedTileCount += 1;
+                    status.completedTileSize += storedResource->second;
+                }
+
+                observer->statusChanged(status);
+                continueDownload();
+                return;
+            }
 
             if (callback) {
                 callback(onlineResponse);

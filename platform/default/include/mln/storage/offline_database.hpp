@@ -73,6 +73,18 @@ public:
     std::exception_ptr deleteRegion(OfflineRegion&&);
     std::exception_ptr invalidateRegion(int64_t regionID);
 
+    /// Re-points a region at a new style generation and marks it for a refresh.
+    ///
+    /// The refresh fetches the region's stored resources again and overwrites them in place. It
+    /// never marks them unusable, so the region stays readable offline while it runs.
+    std::exception_ptr refreshRegion(int64_t regionID, const OfflineRegionDefinition&);
+
+    /// Whether the region is marked for a refresh.
+    bool getRegionRefresh(int64_t regionID);
+
+    /// Clears the refresh marker once a refresh has completed.
+    std::exception_ptr clearRegionRefresh(int64_t regionID);
+
     // Return value is (response, stored size)
     std::optional<std::pair<Response, uint64_t>> getRegionResource(const Resource&);
     std::optional<int64_t> hasRegionResource(const Resource&);
@@ -106,6 +118,7 @@ private:
     void migrateToVersion3();
     void migrateToVersion6();
     void migrateToVersion7();
+    void migrateToVersion8();
     void cleanup();
     bool disabled();
     void vacuum();

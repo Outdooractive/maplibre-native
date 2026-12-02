@@ -84,6 +84,9 @@ void OfflineDatabase::initialize() {
             migrateToVersion7();
             // fall through
         case 7:
+            migrateToVersion8();
+            // fall through
+        case 8:
             // Happy path; we're done
             return;
         default:
@@ -205,7 +208,7 @@ void OfflineDatabase::createSchema() {
 
     mapbox::sqlite::Transaction transaction(*db);
     db->exec(offlineDatabaseSchema);
-    db->exec("PRAGMA user_version = 7");
+    db->exec("PRAGMA user_version = 8");
     transaction.commit();
 }
 
@@ -254,6 +257,17 @@ void OfflineDatabase::migrateToVersion7() {
     // There is no evident change between v6 and v7
     mapbox::sqlite::Transaction transaction(*db);
     db->exec("PRAGMA user_version = 7");
+    transaction.commit();
+}
+
+void OfflineDatabase::migrateToVersion8() {
+    assert(db);
+    checkFlags();
+
+    mapbox::sqlite::Transaction transaction(*db);
+    db->exec(
+        "ALTER TABLE regions ADD COLUMN refresh INTEGER NOT NULL DEFAULT 0");
+    db->exec("PRAGMA user_version = 8");
     transaction.commit();
 }
 
@@ -857,6 +871,61 @@ std::exception_ptr OfflineDatabase::invalidateRegion(int64_t regionID) try {
     return nullptr;
 } catch (...) {
     handleError("invalidate region");
+    return std::current_exception();
+}
+
+std::exception_ptr OfflineDatabase::refreshRegion(int64_t regionID,
+                                                  const OfflineRegionDefinition& definition) try {
+    checkFlags();
+
+    mapbox::sqlite::Transaction transaction(*db);
+    // clang-format off
+    mapbox::sqlite::Query query{ getStatement(
+        "UPDATE regions "
+        "SET definition = ?1, refresh = 1 "
+        "WHERE id = ?2 "
+    ) };
+    // clang-format on
+    query.bind(1, encodeOfflineRegionDefinition(definition));
+    query.bind(2, regionID);
+    query.run();
+    transaction.commit();
+
+    return nullptr;
+} catch (...) {
+    handleError("refresh region");
+    return std::current_exception();
+}
+
+bool OfflineDatabase::getRegionRefresh(int64_t regionID) try {
+    mapbox::sqlite::Query query{getStatement("SELECT refresh FROM regions WHERE id = ?1")};
+    query.bind(1, regionID);
+    if (!query.run()) {
+        return false;
+    }
+
+    return query.get<int64_t>(0) != 0;
+} catch (...) {
+    handleError("read region refresh");
+    return false;
+}
+
+std::exception_ptr OfflineDatabase::clearRegionRefresh(int64_t regionID) try {
+    checkFlags();
+
+    mapbox::sqlite::Transaction transaction(*db);
+    // clang-format off
+    mapbox::sqlite::Query query{ getStatement(
+        "UPDATE regions SET refresh = 0 WHERE id = ?"
+    ) };
+    // clang-format on
+    query.bind(1, regionID);
+    query.run();
+    transaction.commit();
+
+    return nullptr;
+} catch (...) {
+    handleError("clear region refresh");
     return std::current_exception();
 }
 

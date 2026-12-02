@@ -646,6 +646,41 @@ const MLNExceptionName MLNUnsupportedRegionTypeException = @"MLNUnsupportedRegio
   });
 }
 
+- (void)refreshPack:(MLNOfflinePack *)pack
+       withStyleURL:(nullable NSURL *)styleURL
+  completionHandler:(void (^)(NSError *_Nullable))completion {
+  mln::OfflineRegion *region = pack.mbglOfflineRegion;
+  if (!region) {
+    if (completion) {
+      dispatch_async(dispatch_get_main_queue(), [completion](void) { completion(nil); });
+    }
+    return;
+  }
+
+  // Keep the region's bounds, zooms and pixel ratio; only the style generation changes.
+  auto definition = region->getDefinition();
+  if (styleURL) {
+    std::string newStyleURL = styleURL.absoluteString.UTF8String;
+    std::visit([&](auto &value) { value.styleURL = newStyleURL; }, definition);
+  }
+
+  _mbglDatabaseFileSource->refreshOfflineRegion(
+      *region, definition, [completion](std::exception_ptr exception) {
+        NSError *error = nil;
+        if (exception) {
+          error =
+              [NSError errorWithDomain:MLNErrorDomain
+                                  code:MLNErrorCodeModifyingOfflineStorageFailed
+                              userInfo:@{
+                                NSLocalizedDescriptionKey : @(mln::util::toString(exception).c_str()),
+                              }];
+        }
+        if (completion) {
+          dispatch_async(dispatch_get_main_queue(), [completion, error](void) { completion(error); });
+        }
+      });
+}
+
 - (void)reloadPacks {
   MLNLogInfo(@"Reloading packs.");
   [self getPacksWithCompletionHandler:^(NSArray<MLNOfflinePack *> *packs,

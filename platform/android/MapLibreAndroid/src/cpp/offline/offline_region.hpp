@@ -58,6 +58,18 @@ public:
         static void onInvalidate(jni::JNIEnv&, const jni::Object<OfflineRegionInvalidateCallback>&);
     };
 
+    class OfflineRegionRefreshCallback {
+    public:
+        static constexpr auto Name() {
+            return "org/maplibre/android/offline/"
+                   "OfflineRegion$OfflineRegionRefreshCallback";
+        };
+
+        static void onError(jni::JNIEnv&, const jni::Object<OfflineRegionRefreshCallback>&, std::exception_ptr);
+
+        static void onRefresh(jni::JNIEnv&, const jni::Object<OfflineRegionRefreshCallback>&);
+    };
+
     class OfflineRegionUpdateMetadataCallback {
     public:
         static constexpr auto Name() {
@@ -87,6 +99,14 @@ public:
     void deleteOfflineRegion(jni::JNIEnv&, const jni::Object<OfflineRegionDeleteCallback>&);
 
     void invalidateOfflineRegion(jni::JNIEnv&, const jni::Object<OfflineRegionInvalidateCallback>&);
+
+    /// Points the region at a new style generation and marks it for a refresh.
+    ///
+    /// The refresh fetches the stored resources again and overwrites them in place, without ever
+    /// marking them unusable.
+    void refreshOfflineRegion(jni::JNIEnv&,
+                              const jni::String& styleURL,
+                              const jni::Object<OfflineRegionRefreshCallback>&);
 
     void updateOfflineRegionMetadata(jni::JNIEnv&,
                                      const jni::Array<jni::jbyte>&,

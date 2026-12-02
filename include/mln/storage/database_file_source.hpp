@@ -249,6 +249,21 @@ public:
      */
     virtual void invalidateOfflineRegion(const OfflineRegion&, std::function<void(std::exception_ptr)>);
 
+    /**
+     * Refreshes an offline region: points it at a new style generation and fetches its stored
+     * resources again, overwriting them in place.
+     *
+     * Unlike invalidateOfflineRegion(), this never marks the stored resources unusable: the region
+     * stays readable offline while the refresh runs, and an interrupted refresh simply leaves a
+     * mix of old and new resources. Resources are requested conditionally, so those that did not
+     * change cost a 304 and no bytes.
+     *
+     * The refresh runs when the region's download state is set to active.
+     */
+    virtual void refreshOfflineRegion(const OfflineRegion&,
+                                      const OfflineRegionDefinition&,
+                                      std::function<void(std::exception_ptr)>);
+
     void setResourceOptions(ResourceOptions) override;
     ResourceOptions getResourceOptions() override;
 

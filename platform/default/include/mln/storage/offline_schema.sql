@@ -122,7 +122,11 @@ CREATE TABLE regions (
   definition TEXT NOT NULL,                         -- JSON formatted definition of a region, a bounding box
                                                     -- or a GeoJSON geometry. See https://geojson.org.
 
-  description BLOB                                  -- User provided data in user-defined format.
+  description BLOB,                                 -- User provided data in user-defined format.
+
+  refresh INTEGER NOT NULL DEFAULT 0                -- Set while the region is being refreshed: stored resources
+                                                    -- are fetched again and overwritten in place instead of
+                                                    -- being skipped.
 );
 
 --
