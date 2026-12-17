@@ -1,12 +1,12 @@
 #pragma once
 
 // THIS IS A GENERATED FILE; EDIT merge_sideloaded.sql INSTEAD
-// To regenerate, run `node platform/default/mln/storage/merge_sideloaded.js`
+// To regenerate, run `node platform/default/include/mln/storage/merge_sideloaded.js`
 
 namespace mln {
 
 static constexpr const char* mergeSideloadedDatabaseSQL =
-    "INSERT INTO regions\n"
+    "INSERT INTO regions (id, definition, description)\n"
     "   SELECT DISTINCT NULL, sr.definition, sr.description\n"
     "    FROM side.regions sr \n"
     "    LEFT JOIN regions r ON sr.definition = r.definition AND "
@@ -31,7 +31,7 @@ static constexpr const char* mergeSideloadedDatabaseSQL =
     "st.x = t.x AND st.y = t.y\n"
     "        WHERE t.id IS NULL\n"
     "        OR st.modified > t.modified;\n"
-    "INSERT OR IGNORE INTO region_tiles\n"
+    "INSERT OR IGNORE INTO region_tiles (region_id, tile_id)\n"
     "    SELECT rm.main_region_id, sti.id\n"
     "    FROM side.region_tiles srt\n"
     "    JOIN region_mapping rm ON srt.region_id = rm.side_region_id\n"
@@ -49,7 +49,7 @@ static constexpr const char* mergeSideloadedDatabaseSQL =
     "    LEFT JOIN resources r ON sr.url = r.url\n"
     "        WHERE r.id IS NULL\n"
     "        OR sr.modified > r.modified;\n"
-    "INSERT OR IGNORE INTO region_resources\n"
+    "INSERT OR IGNORE INTO region_resources (region_id, resource_id)\n"
     "  SELECT rm.main_region_id, sri.id\n"
     "  FROM side.region_resources srr\n"
     "  JOIN region_mapping rm ON srr.region_id = rm.side_region_id\n"

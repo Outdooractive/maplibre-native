@@ -237,7 +237,7 @@ TEST(OfflineDatabase, TEST_REQUIRES_WRITE(SchemaVersion)) {
         OfflineDatabase db(filename, fixture::tileServerOptions);
     }
 
-    EXPECT_EQ(6, databaseUserVersion(filename));
+    EXPECT_EQ(8, databaseUserVersion(filename));
 
     OfflineDatabase db(filename, fixture::tileServerOptions);
     // Now try inserting and reading back to make sure we have a valid database.
@@ -934,6 +934,66 @@ TEST(OfflineDatabase, Invalidate) {
     EXPECT_EQ(0u, log.uncheckedCount());
 }
 
+TEST(OfflineDatabase, Refresh) {
+    using namespace std::chrono_literals;
+
+    OfflineDatabase db(":memory:", fixture::tileServerOptions);
+
+    Response response;
+    response.noContent = true;
+    response.mustRevalidate = false;
+    response.expires = util::now() + 1h;
+
+    OfflineTilePyramidRegionDefinition definition{
+        "maptiler://maps/style", LatLngBounds::hull({1, 2}, {3, 4}), 5, 6, 2.0, true};
+    OfflineRegionMetadata metadata{{1, 2, 3}};
+
+    auto region = db.createRegion(definition, metadata);
+    const auto regionID = region->getID();
+
+    const Resource tile = Resource::tile(
+        "maptiler://tiles/tiles/tile_refresh", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+    const Resource style = Resource::style("maptiler://maps/style_refresh");
+    db.putRegionResource(regionID, tile, response);
+    db.putRegionResource(regionID, style, response);
+
+    // A normal download is not a refresh and has no generation.
+    EXPECT_FALSE(db.getRegionRefresh(regionID));
+    EXPECT_EQ(0, db.getRegionRefreshGeneration(regionID));
+    EXPECT_FALSE(db.isRegionResourceRefreshed(regionID, tile, 1));
+
+    // Starting a refresh allocates the first generation.
+    EXPECT_TRUE(db.refreshRegion(regionID, definition) == nullptr);
+    EXPECT_TRUE(db.getRegionRefresh(regionID));
+    EXPECT_EQ(1, db.getRegionRefreshGeneration(regionID));
+
+    // A resource fetched by the run belongs to that generation.
+    EXPECT_FALSE(db.isRegionResourceRefreshed(regionID, tile, 1));
+    db.putRegionResource(regionID, tile, response);
+    EXPECT_TRUE(db.isRegionResourceRefreshed(regionID, tile, 1));
+    EXPECT_FALSE(db.isRegionResourceRefreshed(regionID, style, 1));
+
+    // Resuming with the same definition keeps the generation: the fetched tile is not repeated.
+    EXPECT_TRUE(db.refreshRegion(regionID, definition) == nullptr);
+    EXPECT_EQ(1, db.getRegionRefreshGeneration(regionID));
+    EXPECT_TRUE(db.isRegionResourceRefreshed(regionID, tile, 1));
+
+    // A changed definition starts the next generation, so everything is fetched again.
+    auto changed = definition;
+    changed.styleURL = "maptiler://maps/style_next";
+    EXPECT_TRUE(db.refreshRegion(regionID, changed) == nullptr);
+    EXPECT_EQ(2, db.getRegionRefreshGeneration(regionID));
+    EXPECT_FALSE(db.isRegionResourceRefreshed(regionID, tile, 2));
+
+    // Completing the refresh clears the marker but keeps the last generation for the next run.
+    EXPECT_TRUE(db.clearRegionRefresh(regionID) == nullptr);
+    EXPECT_FALSE(db.getRegionRefresh(regionID));
+    EXPECT_EQ(0, db.getRegionRefreshGeneration(regionID));
+
+    EXPECT_TRUE(db.refreshRegion(regionID, changed) == nullptr);
+    EXPECT_EQ(3, db.getRegionRefreshGeneration(regionID));
+}
+
 TEST(OfflineDatabase, TEST_REQUIRES_WRITE(ClearAmbientCache)) {
     FixtureLog log;
     deleteDatabaseFiles();
@@ -1284,7 +1344,7 @@ TEST(OfflineDatabase, MigrateFromV2Schema) {
         }
     }
 
-    EXPECT_EQ(6, databaseUserVersion(filename));
+    EXPECT_EQ(8, databaseUserVersion(filename));
     EXPECT_LT(databasePageCount(filename), databasePageCount("test/fixtures/offline_database/v2.db"));
 
     EXPECT_EQ(0u, log.uncheckedCount());
@@ -1306,7 +1366,7 @@ TEST(OfflineDatabase, MigrateFromV3Schema) {
         }
     }
 
-    EXPECT_EQ(6, databaseUserVersion(filename));
+    EXPECT_EQ(8, databaseUserVersion(filename));
 
     EXPECT_EQ(0u, log.uncheckedCount());
 }
@@ -1328,7 +1388,7 @@ TEST(OfflineDatabase, MigrateFromV4Schema) {
         }
     }
 
-    EXPECT_EQ(6, databaseUserVersion(filename));
+    EXPECT_EQ(8, databaseUserVersion(filename));
 
     // Journal mode should be DELETE after migration to v5.
     EXPECT_EQ("delete", databaseJournalMode(filename));
@@ -1355,7 +1415,7 @@ TEST(OfflineDatabase, MigrateFromV5Schema) {
         }
     }
 
-    EXPECT_EQ(6, databaseUserVersion(filename));
+    EXPECT_EQ(8, databaseUserVersion(filename));
 
     EXPECT_EQ((std::vector<std::string>{"id",
                                         "url_template",
@@ -1412,7 +1472,7 @@ TEST(OfflineDatabase, DowngradeSchema) {
         db.setMaximumAmbientCacheSize(0);
     }
 
-    EXPECT_EQ(6, databaseUserVersion(filename));
+    EXPECT_EQ(8, databaseUserVersion(filename));
 
     EXPECT_EQ((std::vector<std::string>{"id",
                                         "url_template",

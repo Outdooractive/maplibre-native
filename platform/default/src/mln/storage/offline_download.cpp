@@ -106,6 +106,7 @@ OfflineDownload::OfflineDownload(int64_t id_,
       offlineDatabase(offlineDatabase_),
       onlineFileSource(onlineFileSource_) {
     refreshing = offlineDatabase.getRegionRefresh(id);
+    refreshGeneration = offlineDatabase.getRegionRefreshGeneration(id);
     setObserver(nullptr);
 }
 
@@ -484,6 +485,29 @@ void OfflineDownload::ensureResource(Resource&& resource, std::function<void(Res
     *workRequestsIt = util::RunLoop::Get()->invokeCancellable([=, this] {
         requests.erase(workRequestsIt);
         const auto resourceKind = resource.kind;
+
+        // A resource this refresh already fetched before it was interrupted is current: count it
+        // from the database instead of fetching and revalidating it again. The callback still runs,
+        // so a skipped style is parsed and queues the rest of the download.
+        if (refreshing && offlineDatabase.isRegionResourceRefreshed(id, resource, refreshGeneration)) {
+            if (auto stored = offlineDatabase.getRegionResource(resource)) {
+                if (callback) {
+                    callback(stored->first);
+                }
+
+                status.completedResourceCount++;
+                status.completedResourceSize += stored->second;
+                if (resourceKind == Resource::Kind::Tile) {
+                    status.completedTileCount += 1;
+                    status.completedTileSize += stored->second;
+                }
+
+                observer->statusChanged(status);
+                continueDownload();
+                return;
+            }
+        }
+
         auto getResourceSizeInDatabase = [&]() -> std::optional<int64_t> {
             std::optional<int64_t> result;
             if (!callback) {

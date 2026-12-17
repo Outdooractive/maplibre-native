@@ -124,9 +124,14 @@ CREATE TABLE regions (
 
   description BLOB,                                 -- User provided data in user-defined format.
 
-  refresh INTEGER NOT NULL DEFAULT 0                -- Set while the region is being refreshed: stored resources
+  refresh INTEGER NOT NULL DEFAULT 0,               -- Set while the region is being refreshed: stored resources
                                                     -- are fetched again and overwritten in place instead of
                                                     -- being skipped.
+
+  refresh_generation INTEGER NOT NULL DEFAULT 0     -- Identifies the refresh run. A resource whose usage row
+                                                    -- carries this generation was already fetched for the
+                                                    -- region in the current run and is not fetched again when
+                                                    -- an interrupted refresh resumes.
 );
 
 --
@@ -137,6 +142,8 @@ CREATE TABLE regions (
 CREATE TABLE region_resources (
   region_id INTEGER NOT NULL REFERENCES regions(id) ON DELETE CASCADE,
   resource_id INTEGER NOT NULL REFERENCES resources(id),
+  refreshed_generation INTEGER NOT NULL DEFAULT 0,  -- Refresh generation that last fetched this resource
+                                                    -- for the region. See regions.refresh_generation.
   UNIQUE (region_id, resource_id)
 );
 
@@ -149,6 +156,8 @@ CREATE TABLE region_resources (
 CREATE TABLE region_tiles (
   region_id INTEGER NOT NULL REFERENCES regions(id) ON DELETE CASCADE,
   tile_id INTEGER NOT NULL REFERENCES tiles(id),
+  refreshed_generation INTEGER NOT NULL DEFAULT 0,  -- Refresh generation that last fetched this tile for
+                                                    -- the region. See regions.refresh_generation.
   UNIQUE (region_id, tile_id)
 );
 

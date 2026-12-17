@@ -267,6 +267,15 @@ void OfflineDatabase::migrateToVersion8() {
     mapbox::sqlite::Transaction transaction(*db);
     db->exec(
         "ALTER TABLE regions ADD COLUMN refresh INTEGER NOT NULL DEFAULT 0");
+    db->exec(
+        "ALTER TABLE regions ADD COLUMN refresh_generation INTEGER NOT NULL "
+        "DEFAULT 0");
+    db->exec(
+        "ALTER TABLE region_resources ADD COLUMN refreshed_generation INTEGER "
+        "NOT NULL DEFAULT 0");
+    db->exec(
+        "ALTER TABLE region_tiles ADD COLUMN refreshed_generation INTEGER NOT "
+        "NULL DEFAULT 0");
     db->exec("PRAGMA user_version = 8");
     transaction.commit();
 }
@@ -878,16 +887,42 @@ std::exception_ptr OfflineDatabase::refreshRegion(int64_t regionID,
                                                   const OfflineRegionDefinition& definition) try {
     checkFlags();
 
+    int64_t refreshGeneration = 0;
+    {
+        // clang-format off
+        mapbox::sqlite::Query query{ getStatement(
+            "SELECT refresh, refresh_generation, definition "
+            "FROM regions "
+            "WHERE id = ?1 "
+        ) };
+        // clang-format on
+        query.bind(1, regionID);
+        if (query.run()) {
+            const bool refreshing = query.get<int64_t>(0) != 0;
+            refreshGeneration = query.get<int64_t>(1);
+
+            const auto previous = decodeOfflineRegionDefinition(query.get<std::string>(2));
+
+            // Resuming keeps the generation so the resources fetched by the interrupted run are
+            // skipped; a new refresh, or one with a changed definition, starts the next generation.
+            if (!refreshing ||
+                encodeOfflineRegionDefinition(previous) != encodeOfflineRegionDefinition(definition)) {
+                ++refreshGeneration;
+            }
+        }
+    }
+
     mapbox::sqlite::Transaction transaction(*db);
     // clang-format off
     mapbox::sqlite::Query query{ getStatement(
         "UPDATE regions "
-        "SET definition = ?1, refresh = 1 "
+        "SET definition = ?1, refresh = 1, refresh_generation = ?3 "
         "WHERE id = ?2 "
     ) };
     // clang-format on
     query.bind(1, encodeOfflineRegionDefinition(definition));
     query.bind(2, regionID);
+    query.bind(3, refreshGeneration);
     query.run();
     transaction.commit();
 
@@ -927,6 +962,81 @@ std::exception_ptr OfflineDatabase::clearRegionRefresh(int64_t regionID) try {
 } catch (...) {
     handleError("clear region refresh");
     return std::current_exception();
+}
+
+int64_t OfflineDatabase::getRegionRefreshGeneration(int64_t regionID) try {
+    // clang-format off
+    mapbox::sqlite::Query query{ getStatement(
+        "SELECT CASE WHEN refresh != 0 THEN refresh_generation ELSE 0 END "
+        "FROM regions "
+        "WHERE id = ?1 "
+    ) };
+    // clang-format on
+    query.bind(1, regionID);
+    if (!query.run()) {
+        return 0;
+    }
+
+    return query.get<int64_t>(0);
+} catch (...) {
+    handleError("read region refresh generation");
+    return 0;
+}
+
+bool OfflineDatabase::isRegionResourceRefreshed(int64_t regionID,
+                                                const Resource& resource,
+                                                int64_t refreshGeneration) try {
+    if (refreshGeneration <= 0) {
+        return false;
+    }
+
+    if (resource.kind == Resource::Kind::Tile) {
+        const Resource::TileData& tile = *resource.tileData;
+
+        // clang-format off
+        mapbox::sqlite::Query query{ getStatement(
+            "SELECT 1 "
+            "FROM region_tiles "
+            "WHERE region_id            = ?1 "
+            "  AND refreshed_generation = ?2 "
+            "  AND tile_id = ("
+            "    SELECT id FROM tiles "
+            "    WHERE url_template = ?3 "
+            "      AND pixel_ratio  = ?4 "
+            "      AND x            = ?5 "
+            "      AND y            = ?6 "
+            "      AND z            = ?7) "
+        ) };
+        // clang-format on
+
+        query.bind(1, regionID);
+        query.bind(2, refreshGeneration);
+        query.bind(3, tile.urlTemplate);
+        query.bind(4, tile.pixelRatio);
+        query.bind(5, tile.x);
+        query.bind(6, tile.y);
+        query.bind(7, tile.z);
+        return query.run();
+    }
+
+    // clang-format off
+    mapbox::sqlite::Query query{ getStatement(
+        "SELECT 1 "
+        "FROM region_resources "
+        "WHERE region_id            = ?1 "
+        "  AND refreshed_generation = ?2 "
+        "  AND resource_id = ("
+        "    SELECT id FROM resources WHERE url = ?3) "
+    ) };
+    // clang-format on
+
+    query.bind(1, regionID);
+    query.bind(2, refreshGeneration);
+    query.bind(3, cacheKey(resource));
+    return query.run();
+} catch (...) {
+    handleError("read region resource refresh generation");
+    return false;
 }
 
 expected<OfflineRegions, std::exception_ptr> OfflineDatabase::listRegions() try {
@@ -1010,12 +1120,11 @@ expected<OfflineRegions, std::exception_ptr> OfflineDatabase::mergeDatabase(cons
         return unexpected<std::exception_ptr>(std::current_exception());
     }
     try {
-        // Support sideloaded databases at user_version = 7. Future schema
-        // version changes will need to implement migration paths for sideloaded
-        // databases at version 7.
+        // Side databases from version 6 carry every column this merge copies; the columns added
+        // later are left at their defaults. A side database from a newer version is refused.
         auto sideUserVersion = static_cast<int>(getPragma<int64_t>("PRAGMA side.user_version"));
         const auto mainUserVersion = getPragma<int64_t>("PRAGMA user_version");
-        if (sideUserVersion < 7 || sideUserVersion != mainUserVersion) {
+        if (sideUserVersion < 6 || sideUserVersion > mainUserVersion) {
             throw std::runtime_error("Merge database has incorrect user_version");
         }
 
@@ -1083,12 +1192,11 @@ OfflineDatabase::mergeTilepack(const std::string& sideDatabasePath, const int64_
     }
 
     try {
-        // Support sideloaded databases at user_version = 7. Future schema version
-        // changes will need to implement migration paths for sideloaded databases at
-        // version 7.
+        // Side databases from version 6 carry every column this merge copies; the columns added
+        // later are left at their defaults. A side database from a newer version is refused.
         auto sideUserVersion = static_cast<int>(getPragma<int64_t>("PRAGMA side.user_version"));
         const auto mainUserVersion = getPragma<int64_t>("PRAGMA user_version");
-        if (sideUserVersion < 7 || sideUserVersion != mainUserVersion) {
+        if (sideUserVersion < 6 || sideUserVersion > mainUserVersion) {
             throw std::runtime_error("Tilepack has incorrect user_version");
         }
 
@@ -1187,7 +1295,7 @@ uint64_t OfflineDatabase::putRegionResource(int64_t regionID, const Resource& re
         initialize();
     }
     mapbox::sqlite::Transaction transaction(*db);
-    auto size = putRegionResourceInternal(regionID, resource, response);
+    auto size = putRegionResourceInternal(regionID, resource, response, getRegionRefreshGeneration(regionID));
     transaction.commit();
     return size;
 } catch (...) {
@@ -1213,11 +1321,12 @@ void OfflineDatabase::putRegionResources(int64_t regionID,
     uint64_t completedTileCount = 0;
     uint64_t completedTileSize = 0;
 
+    const auto refreshGeneration = getRegionRefreshGeneration(regionID);
     for (const auto& elem : resources) {
         const auto& resource = std::get<0>(elem);
         const auto& response = std::get<1>(elem);
 
-        uint64_t resourceSize = putRegionResourceInternal(regionID, resource, response);
+        uint64_t resourceSize = putRegionResourceInternal(regionID, resource, response, refreshGeneration);
         completedResourceCount++;
         completedResourceSize += resourceSize;
         if (resource.kind == Resource::Kind::Tile) {
@@ -1239,16 +1348,17 @@ void OfflineDatabase::putRegionResources(int64_t regionID,
 
 uint64_t OfflineDatabase::putRegionResourceInternal(int64_t regionID,
                                                     const Resource& resource,
-                                                    const Response& response) {
+                                                    const Response& response,
+                                                    int64_t refreshGeneration) {
     checkFlags();
 
     uint64_t size = putInternal(resource, response, false).second;
-    markUsed(regionID, resource);
+    markUsed(regionID, resource, refreshGeneration);
 
     return size;
 }
 
-bool OfflineDatabase::markUsed(int64_t regionID, const Resource& resource) {
+bool OfflineDatabase::markUsed(int64_t regionID, const Resource& resource, int64_t refreshGeneration) {
     checkFlags();
 
     if (resource.kind == Resource::Kind::Tile) {
@@ -1274,6 +1384,31 @@ bool OfflineDatabase::markUsed(int64_t regionID, const Resource& resource) {
         insertQuery.run();
 
         bool notOnThisRegion = insertQuery.changes() != 0;
+
+        if (refreshGeneration > 0) {
+            // The usage row already exists during a resume; record that this run fetched the tile.
+            // clang-format off
+            mapbox::sqlite::Query updateQuery{ getStatement(
+                "UPDATE region_tiles "
+                "SET refreshed_generation = ?1 "
+                "WHERE region_id = ?2 "
+                "  AND tile_id IN ("
+                "    SELECT id FROM tiles "
+                "    WHERE url_template = ?3 "
+                "      AND pixel_ratio  = ?4 "
+                "      AND x            = ?5 "
+                "      AND y            = ?6 "
+                "      AND z            = ?7)") };
+            // clang-format on
+            updateQuery.bind(1, refreshGeneration);
+            updateQuery.bind(2, regionID);
+            updateQuery.bind(3, tile.urlTemplate);
+            updateQuery.bind(4, tile.pixelRatio);
+            updateQuery.bind(5, tile.x);
+            updateQuery.bind(6, tile.y);
+            updateQuery.bind(7, tile.z);
+            updateQuery.run();
+        }
 
         // clang-format off
         mapbox::sqlite::Query selectQuery{ getStatement(
@@ -1312,7 +1447,24 @@ bool OfflineDatabase::markUsed(int64_t regionID, const Resource& resource) {
         insertQuery.bind(2, cacheKey(resource));
         insertQuery.run();
 
-        if (insertQuery.changes() == 0) {
+        bool notOnThisRegion = insertQuery.changes() != 0;
+
+        if (refreshGeneration > 0) {
+            // clang-format off
+            mapbox::sqlite::Query updateQuery{ getStatement(
+                "UPDATE region_resources "
+                "SET refreshed_generation = ?1 "
+                "WHERE region_id = ?2 "
+                "  AND resource_id IN ("
+                "    SELECT id FROM resources WHERE url = ?3)") };
+            // clang-format on
+            updateQuery.bind(1, refreshGeneration);
+            updateQuery.bind(2, regionID);
+            updateQuery.bind(3, cacheKey(resource));
+            updateQuery.run();
+        }
+
+        if (!notOnThisRegion) {
             return false;
         }
 
@@ -1534,9 +1686,10 @@ void OfflineDatabase::markUsedResources(int64_t regionID, const std::list<Resour
     if (!db) {
         initialize();
     }
+    const auto refreshGeneration = getRegionRefreshGeneration(regionID);
     mapbox::sqlite::Transaction transaction(*db);
     for (const auto& resource : resources) {
-        markUsed(regionID, resource);
+        markUsed(regionID, resource, refreshGeneration);
     }
     transaction.commit();
 } catch (...) {

@@ -166,6 +166,53 @@ TEST(OfflineDownload, InlineSource) {
     test.loop.run();
 }
 
+TEST(OfflineDownload, RefreshResumeSkipsFetchedResources) {
+    OfflineTest test;
+    auto region = test.createRegion();
+    ASSERT_TRUE(region);
+
+    const OfflineTilePyramidRegionDefinition definition{
+        "http://127.0.0.1:3000/style.json", LatLngBounds::world(), 0.0, 0.0, 1.0, true};
+    ASSERT_TRUE(test.db.refreshRegion(region->getID(), definition) == nullptr);
+
+    // Simulate a refresh that was interrupted after it fetched the style and its only tile.
+    const Resource style = Resource::style("http://127.0.0.1:3000/style.json");
+    const Resource tile = Resource::tile(
+        "http://127.0.0.1:3000/{z}-{x}-{y}.vector.pbf", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+    test.db.putRegionResource(region->getID(), style, test.response("inline_source.style.json"));
+    test.db.putRegionResource(region->getID(), tile, test.response("0-0-0.vector.pbf"));
+
+    bool requestedStyle = false;
+    bool requestedTile = false;
+    test.fileSource.styleResponse = [&](const Resource&) {
+        requestedStyle = true;
+        return test.response("inline_source.style.json");
+    };
+    test.fileSource.tileResponse = [&](const Resource&) {
+        requestedTile = true;
+        return test.response("0-0-0.vector.pbf");
+    };
+
+    OfflineDownload download(region->getID(), definition, test.db, test.fileSource);
+
+    auto observer = std::make_unique<MockObserver>();
+    observer->statusChangedFn = [&](OfflineRegionStatus status) {
+        if (status.complete()) {
+            EXPECT_EQ(2u, status.completedResourceCount);
+            EXPECT_EQ(1u, status.completedTileCount);
+            test.loop.stop();
+        }
+    };
+
+    download.setObserver(std::move(observer));
+    download.setState(OfflineRegionDownloadState::Active);
+
+    test.loop.run();
+
+    EXPECT_FALSE(requestedStyle);
+    EXPECT_FALSE(requestedTile);
+}
+
 TEST(OfflineDownload, GeoJSONSource) {
     OfflineTest test;
     auto region = test.createRegion();

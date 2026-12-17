@@ -1,4 +1,4 @@
-INSERT INTO regions
+INSERT INTO regions (id, definition, description)
    SELECT DISTINCT NULL, sr.definition, sr.description -- Merge duplicate regions
     FROM side.regions sr 
     LEFT JOIN regions r ON sr.definition = r.definition AND sr.description IS r.description
@@ -16,7 +16,7 @@ REPLACE INTO tiles
         OR st.modified > t.modified; -- ...or tiles that are newer in the side loaded DB.
 
 -- Update region_tiles usage
-INSERT OR IGNORE INTO region_tiles
+INSERT OR IGNORE INTO region_tiles (region_id, tile_id)
     SELECT rm.main_region_id, sti.id
     FROM side.region_tiles srt
     JOIN region_mapping rm ON srt.region_id = rm.side_region_id
@@ -35,7 +35,7 @@ REPLACE INTO resources
         OR sr.modified > r.modified; -- ...or resources that are newer in the side loaded DB.
 
 -- Update region_resources usage
-INSERT OR IGNORE INTO region_resources
+INSERT OR IGNORE INTO region_resources (region_id, resource_id)
   SELECT rm.main_region_id, sri.id
   FROM side.region_resources srr
   JOIN region_mapping rm ON srr.region_id = rm.side_region_id

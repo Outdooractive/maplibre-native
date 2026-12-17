@@ -60,6 +60,10 @@ private:
     /// overwritten in place instead of being skipped.
     bool refreshing = false;
 
+    /// The generation of the running refresh. Resources fetched by it before an interruption are
+    /// not fetched again when the refresh resumes.
+    int64_t refreshGeneration = 0;
+
     std::list<std::unique_ptr<AsyncRequest>> requests;
     std::set<std::string> requiredSourceURLs;
     std::deque<Resource> resourcesRemaining;

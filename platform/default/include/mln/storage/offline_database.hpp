@@ -85,6 +85,12 @@ public:
     /// Clears the refresh marker once a refresh has completed.
     std::exception_ptr clearRegionRefresh(int64_t regionID);
 
+    /// The generation of the refresh currently running for the region, 0 when it is not refreshing.
+    int64_t getRegionRefreshGeneration(int64_t regionID);
+
+    /// Whether the resource was already fetched for the region in the given refresh generation.
+    bool isRegionResourceRefreshed(int64_t regionID, const Resource&, int64_t refreshGeneration);
+
     // Return value is (response, stored size)
     std::optional<std::pair<Response, uint64_t>> getRegionResource(const Resource&);
     std::optional<int64_t> hasRegionResource(const Resource&);
@@ -134,14 +140,14 @@ private:
     std::optional<int64_t> hasResource(const Resource&);
     bool putResource(const Resource&, const Response&, const std::string&, bool compressed);
 
-    uint64_t putRegionResourceInternal(int64_t regionID, const Resource&, const Response&);
+    uint64_t putRegionResourceInternal(int64_t regionID, const Resource&, const Response&, int64_t refreshGeneration);
 
     std::optional<std::pair<Response, uint64_t>> getInternal(const Resource&);
     std::optional<int64_t> hasInternal(const Resource&);
     std::pair<bool, uint64_t> putInternal(const Resource&, const Response&, bool evict);
 
     // Return value is true iff the resource was previously unused by any other regions.
-    bool markUsed(int64_t regionID, const Resource&);
+    bool markUsed(int64_t regionID, const Resource&, int64_t refreshGeneration);
 
     std::pair<int64_t, int64_t> getCompletedResourceCountAndSize(int64_t regionID);
     std::pair<int64_t, int64_t> getCompletedTileCountAndSize(int64_t regionID);
