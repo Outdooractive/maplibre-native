@@ -26,6 +26,16 @@ namespace {
 const size_t kResourcesBatchSize = 64;
 const size_t kMarkBatchSize = 200;
 
+bool hasSameData(const mln::Response& lhs, const mln::Response& rhs) {
+    if (lhs.data == rhs.data) {
+        return true;
+    }
+    if (!lhs.data || !rhs.data) {
+        return false;
+    }
+    return *lhs.data == *rhs.data;
+}
+
 } // namespace
 
 namespace mln {
@@ -487,9 +497,10 @@ void OfflineDownload::ensureResource(Resource&& resource, std::function<void(Res
         const auto resourceKind = resource.kind;
 
         // A resource this refresh already fetched before it was interrupted is current: count it
-        // from the database instead of fetching and revalidating it again. The callback still runs,
-        // so a skipped style is parsed and queues the rest of the download.
-        if (refreshing && offlineDatabase.isRegionResourceRefreshed(id, resource, refreshGeneration)) {
+        // from the database instead of fetching and revalidating it again. The style is always
+        // revalidated so a style deploy that happened during the interruption is noticed below.
+        if (refreshing && resourceKind != Resource::Kind::Style &&
+            offlineDatabase.isRegionResourceRefreshed(id, resource, refreshGeneration)) {
             if (auto stored = offlineDatabase.getRegionResource(resource)) {
                 if (callback) {
                     callback(stored->first);
@@ -591,6 +602,16 @@ void OfflineDownload::ensureResource(Resource&& resource, std::function<void(Res
                 observer->statusChanged(status);
                 continueDownload();
                 return;
+            }
+
+            // A refreshed style may point at new sources or tiles. When its content changed while
+            // the refresh was interrupted, the resources fetched by the earlier run are no longer
+            // current: start the next generation so none of them is skipped.
+            if (refreshing && resourceKind == Resource::Kind::Style && storedResource &&
+                !hasSameData(storedResource->first, onlineResponse)) {
+                if (auto newGeneration = offlineDatabase.bumpRegionRefreshGeneration(id); newGeneration > 0) {
+                    refreshGeneration = newGeneration;
+                }
             }
 
             if (callback) {

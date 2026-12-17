@@ -994,6 +994,69 @@ TEST(OfflineDatabase, Refresh) {
     EXPECT_EQ(3, db.getRegionRefreshGeneration(regionID));
 }
 
+TEST(OfflineDatabase, RefreshGenerationIsPerRegion) {
+    using namespace std::chrono_literals;
+
+    OfflineDatabase db(":memory:", fixture::tileServerOptions);
+
+    Response response;
+    response.noContent = true;
+    response.mustRevalidate = false;
+    response.expires = util::now() + 1h;
+
+    OfflineTilePyramidRegionDefinition definition{
+        "maptiler://maps/style", LatLngBounds::hull({1, 2}, {3, 4}), 5, 6, 2.0, true};
+    OfflineRegionMetadata metadata{{1, 2, 3}};
+
+    auto regionA = db.createRegion(definition, metadata);
+    auto regionB = db.createRegion(definition, metadata);
+    const auto regionAID = regionA->getID();
+    const auto regionBID = regionB->getID();
+
+    const Resource tile = Resource::tile(
+        "maptiler://tiles/tiles/tile_shared", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+    db.putRegionResource(regionAID, tile, response);
+    db.putRegionResource(regionBID, tile, response);
+
+    // Refreshing A marks the shared tile for A only.
+    EXPECT_TRUE(db.refreshRegion(regionAID, definition) == nullptr);
+    db.putRegionResource(regionAID, tile, response);
+
+    EXPECT_TRUE(db.isRegionResourceRefreshed(regionAID, tile, 1));
+    EXPECT_FALSE(db.isRegionResourceRefreshed(regionBID, tile, 1));
+
+    // A resource fetched outside a refresh is not part of a generation.
+    EXPECT_FALSE(db.isRegionResourceRefreshed(regionBID, tile, 0));
+
+    // A resource revalidated with a 304 is marked for the generation as well.
+    EXPECT_EQ(2, db.bumpRegionRefreshGeneration(regionAID));
+    EXPECT_FALSE(db.isRegionResourceRefreshed(regionAID, tile, 2));
+    db.markUsedResources(regionAID, {tile});
+    EXPECT_TRUE(db.isRegionResourceRefreshed(regionAID, tile, 2));
+
+    // Bumping only applies while the region is refreshing.
+    EXPECT_EQ(0, db.bumpRegionRefreshGeneration(regionBID));
+}
+
+TEST(OfflineDatabase, TEST_REQUIRES_WRITE(RefreshRepairsMalformedDefinition)) {
+    deleteDatabaseFiles();
+
+    OfflineDatabase db(filename, fixture::tileServerOptions);
+    OfflineTilePyramidRegionDefinition definition{
+        "maptiler://maps/style", LatLngBounds::hull({1, 2}, {3, 4}), 5, 6, 2.0, true};
+    auto region = db.createRegion(definition, OfflineRegionMetadata{{1, 2, 3}});
+
+    {
+        mapbox::sqlite::Database raw = mapbox::sqlite::Database::open(filename, mapbox::sqlite::ReadWriteCreate);
+        raw.setBusyTimeout(Milliseconds(1000));
+        raw.exec("UPDATE regions SET definition = 'not json'");
+    }
+
+    // The refresh replaces the malformed definition and counts as a new run rather than failing.
+    EXPECT_TRUE(db.refreshRegion(region->getID(), definition) == nullptr);
+    EXPECT_EQ(1, db.getRegionRefreshGeneration(region->getID()));
+}
+
 TEST(OfflineDatabase, TEST_REQUIRES_WRITE(ClearAmbientCache)) {
     FixtureLog log;
     deleteDatabaseFiles();

@@ -91,6 +91,10 @@ public:
     /// Whether the resource was already fetched for the region in the given refresh generation.
     bool isRegionResourceRefreshed(int64_t regionID, const Resource&, int64_t refreshGeneration);
 
+    /// Starts the next refresh generation for a region that is refreshing, so resources fetched by
+    /// the previous generation are fetched again. Returns the new generation, 0 when not refreshing.
+    int64_t bumpRegionRefreshGeneration(int64_t regionID);
+
     // Return value is (response, stored size)
     std::optional<std::pair<Response, uint64_t>> getRegionResource(const Resource&);
     std::optional<int64_t> hasRegionResource(const Resource&);

@@ -901,12 +901,17 @@ std::exception_ptr OfflineDatabase::refreshRegion(int64_t regionID,
             const bool refreshing = query.get<int64_t>(0) != 0;
             refreshGeneration = query.get<int64_t>(1);
 
-            const auto previous = decodeOfflineRegionDefinition(query.get<std::string>(2));
+            bool sameDefinition = false;
+            try {
+                const auto previous = decodeOfflineRegionDefinition(query.get<std::string>(2));
+                sameDefinition = encodeOfflineRegionDefinition(previous) == encodeOfflineRegionDefinition(definition);
+            } catch (...) {
+                // A malformed stored definition is replaced by the refresh, which counts as a new run.
+            }
 
             // Resuming keeps the generation so the resources fetched by the interrupted run are
             // skipped; a new refresh, or one with a changed definition, starts the next generation.
-            if (!refreshing ||
-                encodeOfflineRegionDefinition(previous) != encodeOfflineRegionDefinition(definition)) {
+            if (!refreshing || !sameDefinition) {
                 ++refreshGeneration;
             }
         }
@@ -1037,6 +1042,27 @@ bool OfflineDatabase::isRegionResourceRefreshed(int64_t regionID,
 } catch (...) {
     handleError("read region resource refresh generation");
     return false;
+}
+
+int64_t OfflineDatabase::bumpRegionRefreshGeneration(int64_t regionID) try {
+    checkFlags();
+
+    mapbox::sqlite::Transaction transaction(*db);
+    // clang-format off
+    mapbox::sqlite::Query query{ getStatement(
+        "UPDATE regions "
+        "SET refresh_generation = refresh_generation + 1 "
+        "WHERE id = ?1 AND refresh != 0 "
+    ) };
+    // clang-format on
+    query.bind(1, regionID);
+    query.run();
+    transaction.commit();
+
+    return getRegionRefreshGeneration(regionID);
+} catch (...) {
+    handleError("bump region refresh generation");
+    return 0;
 }
 
 expected<OfflineRegions, std::exception_ptr> OfflineDatabase::listRegions() try {

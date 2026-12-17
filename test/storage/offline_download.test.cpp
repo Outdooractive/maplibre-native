@@ -209,8 +209,115 @@ TEST(OfflineDownload, RefreshResumeSkipsFetchedResources) {
 
     test.loop.run();
 
-    EXPECT_FALSE(requestedStyle);
+    // The style is revalidated so a deploy during the interruption is noticed; its content is
+    // unchanged, so the tile fetched by the interrupted run is still skipped.
+    EXPECT_TRUE(requestedStyle);
     EXPECT_FALSE(requestedTile);
+}
+
+TEST(OfflineDownload, RefreshResumeKeepsGenerationWhenStyleNotModified) {
+    OfflineTest test;
+    auto region = test.createRegion();
+    ASSERT_TRUE(region);
+
+    const OfflineTilePyramidRegionDefinition definition{
+        "http://127.0.0.1:3000/style.json", LatLngBounds::world(), 0.0, 0.0, 1.0, true};
+    ASSERT_TRUE(test.db.refreshRegion(region->getID(), definition) == nullptr);
+
+    const Resource style = Resource::style("http://127.0.0.1:3000/style.json");
+    const Resource tile = Resource::tile(
+        "http://127.0.0.1:3000/{z}-{x}-{y}.vector.pbf", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+    test.db.putRegionResource(region->getID(), style, test.response("inline_source.style.json"));
+    test.db.putRegionResource(region->getID(), tile, test.response("0-0-0.vector.pbf"));
+
+    bool requestedStyle = false;
+    bool requestedTile = false;
+    test.fileSource.styleResponse = [&](const Resource&) {
+        requestedStyle = true;
+        Response response;
+        response.notModified = true;
+        return response;
+    };
+    test.fileSource.tileResponse = [&](const Resource&) {
+        requestedTile = true;
+        return test.response("0-0-0.vector.pbf");
+    };
+
+    OfflineDownload download(region->getID(), definition, test.db, test.fileSource);
+
+    auto observer = std::make_unique<MockObserver>();
+    observer->statusChangedFn = [&](OfflineRegionStatus status) {
+        if (status.complete()) {
+            EXPECT_EQ(2u, status.completedResourceCount);
+            EXPECT_EQ(1u, status.completedTileCount);
+            test.loop.stop();
+        }
+    };
+
+    download.setObserver(std::move(observer));
+    download.setState(OfflineRegionDownloadState::Active);
+
+    test.loop.run();
+
+    // A 304 confirms the stored style is still current, so the generation stays and the tile
+    // fetched by the interrupted run is skipped.
+    EXPECT_TRUE(requestedStyle);
+    EXPECT_FALSE(requestedTile);
+    EXPECT_TRUE(test.db.isRegionResourceRefreshed(region->getID(), tile, 1));
+}
+
+TEST(OfflineDownload, RefreshResumeRestartsWhenStyleChanged) {
+    OfflineTest test;
+    auto region = test.createRegion();
+    ASSERT_TRUE(region);
+
+    const OfflineTilePyramidRegionDefinition definition{
+        "http://127.0.0.1:3000/style.json", LatLngBounds::world(), 0.0, 0.0, 1.0, true};
+    ASSERT_TRUE(test.db.refreshRegion(region->getID(), definition) == nullptr);
+
+    // The interrupted run fetched the stylesheet before the last deploy; the stored copy differs
+    // from the one the server serves now.
+    auto oldStyle = test.response("inline_source.style.json");
+    oldStyle.data = std::make_shared<std::string>(*oldStyle.data + "\n");
+    const Resource style = Resource::style("http://127.0.0.1:3000/style.json");
+    const Resource tile = Resource::tile(
+        "http://127.0.0.1:3000/{z}-{x}-{y}.vector.pbf", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+    test.db.putRegionResource(region->getID(), style, oldStyle);
+    test.db.putRegionResource(region->getID(), tile, test.response("0-0-0.vector.pbf"));
+
+    bool requestedStyle = false;
+    bool requestedTile = false;
+    test.fileSource.styleResponse = [&](const Resource&) {
+        requestedStyle = true;
+        return test.response("inline_source.style.json");
+    };
+    test.fileSource.tileResponse = [&](const Resource&) {
+        requestedTile = true;
+        return test.response("0-0-0.vector.pbf");
+    };
+
+    OfflineDownload download(region->getID(), definition, test.db, test.fileSource);
+
+    auto observer = std::make_unique<MockObserver>();
+    observer->statusChangedFn = [&](OfflineRegionStatus status) {
+        if (status.complete()) {
+            EXPECT_EQ(2u, status.completedResourceCount);
+            EXPECT_EQ(1u, status.completedTileCount);
+            test.loop.stop();
+        }
+    };
+
+    download.setObserver(std::move(observer));
+    download.setState(OfflineRegionDownloadState::Active);
+
+    test.loop.run();
+
+    // The changed style starts a new generation, so the tile fetched by the earlier run is fetched
+    // again instead of being skipped.
+    EXPECT_TRUE(requestedStyle);
+    EXPECT_TRUE(requestedTile);
+    EXPECT_TRUE(test.db.isRegionResourceRefreshed(region->getID(), tile, 2));
+    EXPECT_FALSE(test.db.isRegionResourceRefreshed(region->getID(), tile, 1));
 }
 
 TEST(OfflineDownload, GeoJSONSource) {
