@@ -165,6 +165,17 @@ public:
     void refreshRegion(int64_t regionID,
                        const OfflineRegionDefinition& definition,
                        const std::function<void(std::exception_ptr)>& callback) {
+        // Dropping the cached download would destroy an active download mid-flight and leave the
+        // region half-refreshed. Callers are expected to wait for the download to finish; refuse
+        // instead of risking the region.
+        if (auto it = downloads.find(regionID); it != downloads.end()) {
+            if (it->second->getStatus().downloadState == OfflineRegionDownloadState::Active) {
+                callback(std::make_exception_ptr(
+                    std::runtime_error("Cannot refresh a region while its download is active")));
+                return;
+            }
+        }
+
         // Drop the cached download so the next activation reads the new definition and the marker.
         downloads.erase(regionID);
         callback(db->refreshRegion(regionID, definition));

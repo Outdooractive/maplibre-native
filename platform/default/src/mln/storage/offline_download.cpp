@@ -612,6 +612,13 @@ void OfflineDownload::ensureResource(Resource&& resource, std::function<void(Res
                 if (auto newGeneration = offlineDatabase.bumpRegionRefreshGeneration(id); newGeneration > 0) {
                     refreshGeneration = newGeneration;
                 }
+                else {
+                    // Bumping failed, so there is no generation that marks the earlier run's
+                    // resources as fetched. Keeping the old generation would skip them although the
+                    // style changed; stopping the skipping instead refetches what may already be
+                    // current, which is wasteful but never leaves resources that no longer match.
+                    refreshGeneration = 0;
+                }
             }
 
             if (callback) {

@@ -237,7 +237,7 @@ TEST(OfflineDatabase, TEST_REQUIRES_WRITE(SchemaVersion)) {
         OfflineDatabase db(filename, fixture::tileServerOptions);
     }
 
-    EXPECT_EQ(8, databaseUserVersion(filename));
+    EXPECT_EQ(9, databaseUserVersion(filename));
 
     OfflineDatabase db(filename, fixture::tileServerOptions);
     // Now try inserting and reading back to make sure we have a valid database.
@@ -267,7 +267,7 @@ TEST(OfflineDatabase, TEST_REQUIRES_WRITE(Invalid)) {
             log.count(error(ResultCode::NotADB, "Can't open database: file is not a database"), true));
     EXPECT_EQ(
         1u,
-        log.count({EventSeverity::Warning, Event::Database, -1, "Removing existing incompatible offline database"}));
+        log.count({EventSeverity::Warning, Event::Database, -1, "Removing existing offline database"}));
 
     // Now try inserting and reading back to make sure we have a valid database.
     for (const auto& res : {fixture::resource, fixture::tile}) {
@@ -1057,6 +1057,39 @@ TEST(OfflineDatabase, TEST_REQUIRES_WRITE(RefreshRepairsMalformedDefinition)) {
     EXPECT_EQ(1, db.getRegionRefreshGeneration(region->getID()));
 }
 
+TEST(OfflineDatabase, TEST_REQUIRES_WRITE(MigrateFromV8Schema)) {
+    deleteDatabaseFiles();
+
+    OfflineTilePyramidRegionDefinition definition{
+        "maptiler://maps/style", LatLngBounds::hull({1, 2}, {3, 4}), 5, 6, 2.0, true};
+    int64_t regionID;
+    {
+        OfflineDatabase db(filename, fixture::tileServerOptions);
+        auto region = db.createRegion(definition, OfflineRegionMetadata{{1, 2, 3}});
+        EXPECT_TRUE(bool(region));
+        regionID = region->getID();
+    }
+
+    {
+        // Roll the database back to the schema 8 that the first SDK release with refresh support
+        // created: it has the refresh column but none of the refresh-generation columns.
+        mapbox::sqlite::Database raw = mapbox::sqlite::Database::open(filename, mapbox::sqlite::ReadWriteCreate);
+        raw.setBusyTimeout(Milliseconds(1000));
+        raw.exec("ALTER TABLE regions DROP COLUMN refresh_generation");
+        raw.exec("ALTER TABLE region_resources DROP COLUMN refreshed_generation");
+        raw.exec("ALTER TABLE region_tiles DROP COLUMN refreshed_generation");
+        raw.exec("PRAGMA user_version = 8");
+    }
+
+    // Reopening migrates the database to schema 9 instead of treating it as current.
+    OfflineDatabase db(filename, fixture::tileServerOptions);
+    EXPECT_EQ(9, databaseUserVersion(filename));
+
+    // The generation columns are back, so a refresh can be started on the migrated database.
+    EXPECT_TRUE(db.refreshRegion(regionID, definition) == nullptr);
+    EXPECT_EQ(1, db.getRegionRefreshGeneration(regionID));
+}
+
 TEST(OfflineDatabase, TEST_REQUIRES_WRITE(ClearAmbientCache)) {
     FixtureLog log;
     deleteDatabaseFiles();
@@ -1407,7 +1440,7 @@ TEST(OfflineDatabase, MigrateFromV2Schema) {
         }
     }
 
-    EXPECT_EQ(8, databaseUserVersion(filename));
+    EXPECT_EQ(9, databaseUserVersion(filename));
     EXPECT_LT(databasePageCount(filename), databasePageCount("test/fixtures/offline_database/v2.db"));
 
     EXPECT_EQ(0u, log.uncheckedCount());
@@ -1429,7 +1462,7 @@ TEST(OfflineDatabase, MigrateFromV3Schema) {
         }
     }
 
-    EXPECT_EQ(8, databaseUserVersion(filename));
+    EXPECT_EQ(9, databaseUserVersion(filename));
 
     EXPECT_EQ(0u, log.uncheckedCount());
 }
@@ -1451,7 +1484,7 @@ TEST(OfflineDatabase, MigrateFromV4Schema) {
         }
     }
 
-    EXPECT_EQ(8, databaseUserVersion(filename));
+    EXPECT_EQ(9, databaseUserVersion(filename));
 
     // Journal mode should be DELETE after migration to v5.
     EXPECT_EQ("delete", databaseJournalMode(filename));
@@ -1478,7 +1511,7 @@ TEST(OfflineDatabase, MigrateFromV5Schema) {
         }
     }
 
-    EXPECT_EQ(8, databaseUserVersion(filename));
+    EXPECT_EQ(9, databaseUserVersion(filename));
 
     EXPECT_EQ((std::vector<std::string>{"id",
                                         "url_template",
@@ -1535,7 +1568,7 @@ TEST(OfflineDatabase, DowngradeSchema) {
         db.setMaximumAmbientCacheSize(0);
     }
 
-    EXPECT_EQ(8, databaseUserVersion(filename));
+    EXPECT_EQ(9, databaseUserVersion(filename));
 
     EXPECT_EQ((std::vector<std::string>{"id",
                                         "url_template",
@@ -1558,7 +1591,7 @@ TEST(OfflineDatabase, DowngradeSchema) {
 
     EXPECT_EQ(
         1u,
-        log.count({EventSeverity::Warning, Event::Database, -1, "Removing existing incompatible offline database"}));
+        log.count({EventSeverity::Warning, Event::Database, -1, "Removing existing offline database"}));
     EXPECT_EQ(0u, log.uncheckedCount());
 }
 
@@ -1572,7 +1605,7 @@ TEST(OfflineDatabase, CorruptDatabaseOnOpen) {
     EXPECT_EQ(1u, log.count(error(ResultCode::Corrupt, "Can't open database: database disk image is malformed"), true));
     EXPECT_EQ(
         1u,
-        log.count({EventSeverity::Warning, Event::Database, -1, "Removing existing incompatible offline database"}));
+        log.count({EventSeverity::Warning, Event::Database, -1, "Removing existing offline database"}));
     EXPECT_EQ(0u, log.uncheckedCount());
 
     // Now try inserting and reading back to make sure we have a valid database.
@@ -1604,7 +1637,7 @@ TEST(OfflineDatabase, CorruptDatabaseOnQuery) {
     EXPECT_EQ(1u, log.count(error(ResultCode::Corrupt, "Can't read resource: database disk image is malformed"), true));
     EXPECT_EQ(
         1u,
-        log.count({EventSeverity::Warning, Event::Database, -1, "Removing existing incompatible offline database"}));
+        log.count({EventSeverity::Warning, Event::Database, -1, "Removing existing offline database"}));
     EXPECT_EQ(0u, log.uncheckedCount());
 
     // Now try inserting and reading back to make sure we have a valid database.
@@ -1667,11 +1700,13 @@ TEST(OfflineDatabase, TEST_REQUIRES_WRITE(DisallowedIO)) {
     EXPECT_EQ(0u, log.uncheckedCount());
 
     EXPECT_EQ(0u, db.putRegionResource(region->getID(), fixture::resource, fixture::response));
+    EXPECT_EQ(1u, log.count(warning(ResultCode::Auth, "Can't read region refresh generation: authorization denied")));
     EXPECT_EQ(1u, log.count(warning(ResultCode::Auth, "Can't write region resource: authorization denied")));
     EXPECT_EQ(0u, log.uncheckedCount());
 
     OfflineRegionStatus status;
     db.putRegionResources(region->getID(), {std::make_tuple(fixture::resource, fixture::response)}, status);
+    EXPECT_EQ(1u, log.count(warning(ResultCode::Auth, "Can't read region refresh generation: authorization denied")));
     EXPECT_EQ(1u, log.count(warning(ResultCode::Auth, "Can't write region resources: authorization denied")));
     EXPECT_EQ(0u, log.uncheckedCount());
 
@@ -1930,7 +1965,7 @@ TEST(OfflineDatabase, ResetDatabase) {
     EXPECT_EQ(0u, regions.size());
     EXPECT_EQ(
         1u,
-        log.count({EventSeverity::Warning, Event::Database, -1, "Removing existing incompatible offline database"}));
+        log.count({EventSeverity::Warning, Event::Database, -1, "Removing existing offline database"}));
     EXPECT_EQ(0u, log.uncheckedCount());
 }
 
@@ -1949,7 +1984,7 @@ TEST(OfflineDatabase, ResetInMemoryDatabase) {
         EXPECT_EQ(
             1u,
             log.count(
-                {EventSeverity::Warning, Event::Database, -1, "Removing existing incompatible offline database"}));
+                {EventSeverity::Warning, Event::Database, -1, "Removing existing offline database"}));
         EXPECT_EQ(0u, log.uncheckedCount());
     }
 }

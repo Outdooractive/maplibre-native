@@ -129,6 +129,7 @@ private:
     void migrateToVersion6();
     void migrateToVersion7();
     void migrateToVersion8();
+    void migrateToVersion9();
     void cleanup();
     bool disabled();
     void vacuum();

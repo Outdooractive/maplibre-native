@@ -87,6 +87,9 @@ void OfflineDatabase::initialize() {
             migrateToVersion8();
             // fall through
         case 8:
+            migrateToVersion9();
+            // fall through
+        case 9:
             // Happy path; we're done
             return;
         default:
@@ -192,13 +195,13 @@ void OfflineDatabase::createSchema() {
     vacuum();
 
     if (tileServerOptions.useWalJournal()) {
-        Log::Info(Event::Database, "Using journal_mode=WAL in the offline db");
+        Log::Debug(Event::Database, "Using journal_mode=WAL in the offline db");
         db->exec("PRAGMA journal_mode = WAL");
         db->exec("PRAGMA synchronous = NORMAL");
         db->exec("PRAGMA temp_store = MEMORY");
     }
     else {
-        Log::Info(Event::Database, "Using journal_mode=DELETE in the offline db");
+        Log::Debug(Event::Database, "Using journal_mode=DELETE in the offline db");
         db->exec("PRAGMA journal_mode = DELETE");
         db->exec("PRAGMA synchronous = FULL");
     }
@@ -208,7 +211,7 @@ void OfflineDatabase::createSchema() {
 
     mapbox::sqlite::Transaction transaction(*db);
     db->exec(offlineDatabaseSchema);
-    db->exec("PRAGMA user_version = 8");
+    db->exec("PRAGMA user_version = 9");
     transaction.commit();
 }
 
@@ -267,6 +270,15 @@ void OfflineDatabase::migrateToVersion8() {
     mapbox::sqlite::Transaction transaction(*db);
     db->exec(
         "ALTER TABLE regions ADD COLUMN refresh INTEGER NOT NULL DEFAULT 0");
+    db->exec("PRAGMA user_version = 8");
+    transaction.commit();
+}
+
+void OfflineDatabase::migrateToVersion9() {
+    assert(db);
+    checkFlags();
+
+    mapbox::sqlite::Transaction transaction(*db);
     db->exec(
         "ALTER TABLE regions ADD COLUMN refresh_generation INTEGER NOT NULL "
         "DEFAULT 0");
@@ -276,7 +288,7 @@ void OfflineDatabase::migrateToVersion8() {
     db->exec(
         "ALTER TABLE region_tiles ADD COLUMN refreshed_generation INTEGER NOT "
         "NULL DEFAULT 0");
-    db->exec("PRAGMA user_version = 8");
+    db->exec("PRAGMA user_version = 9");
     transaction.commit();
 }
 
@@ -1583,7 +1595,7 @@ bool OfflineDatabase::evict(uint64_t neededFreeSize, bool limitNumberOfResources
             // Don't delete more than 200 elements to prevent hangs
             resourcesToDelete = std::min(uint64_t(200), resourcesToDelete);
         }
-        Log::Info(Event::Database, "evict ambient cache, new = " + std::to_string(newAmbientCacheSize) + ", maximum = " + std::to_string(maximumAmbientCacheSize) + ", removing " + std::to_string(resourcesToDelete));
+        Log::Debug(Event::Database, "evict ambient cache, new = " + std::to_string(newAmbientCacheSize) + ", maximum = " + std::to_string(maximumAmbientCacheSize) + ", removing " + std::to_string(resourcesToDelete));
 
         // clang-format off
         mapbox::sqlite::Query accessedQuery{ getStatement(
@@ -1640,7 +1652,7 @@ bool OfflineDatabase::evict(uint64_t neededFreeSize, bool limitNumberOfResources
         tileQuery.run();
         const uint64_t tileChanges = tileQuery.changes();
 
-        Log::Info(Event::Database, "evict ambient cache, removed " + std::to_string(resourceChanges) + " resources, " + std::to_string(tileChanges) + " tiles");
+        Log::Debug(Event::Database, "evict ambient cache, removed " + std::to_string(resourceChanges) + " resources, " + std::to_string(tileChanges) + " tiles");
 
         // The cached value of offlineTileCount does not need to be updated
         // here because only non-offline tiles can be removed by eviction.
