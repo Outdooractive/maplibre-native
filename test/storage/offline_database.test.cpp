@@ -985,12 +985,123 @@ TEST(OfflineDatabase, Refresh) {
     EXPECT_EQ(2, db.getRegionRefreshGeneration(regionID));
     EXPECT_FALSE(db.isRegionResourceRefreshed(regionID, tile, 2));
 
-    // Completing the refresh clears the marker but keeps the last generation for the next run.
+    // The target definition is pending: clients still see the live definition and its resources
+    // stay readable until the refresh completes.
+    EXPECT_EQ("maptiler://maps/style",
+              std::visit([](const auto& def) { return def.styleURL; }, db.getRegionDefinition(regionID).value()));
+    EXPECT_EQ("maptiler://maps/style_next",
+              std::visit([](const auto& def) { return def.styleURL; }, db.getRegionDownloadDefinition(regionID).value()));
+
+    // Completing the refresh clears the marker, promotes the pending definition and keeps the last
+    // generation for the next run.
     EXPECT_TRUE(db.clearRegionRefresh(regionID) == nullptr);
     EXPECT_FALSE(db.getRegionRefresh(regionID));
     EXPECT_EQ(0, db.getRegionRefreshGeneration(regionID));
+    EXPECT_EQ("maptiler://maps/style_next",
+              std::visit([](const auto& def) { return def.styleURL; }, db.getRegionDefinition(regionID).value()));
+    EXPECT_EQ("maptiler://maps/style_next",
+              std::visit([](const auto& def) { return def.styleURL; }, db.getRegionDownloadDefinition(regionID).value()));
 
     EXPECT_TRUE(db.refreshRegion(regionID, changed) == nullptr);
+    EXPECT_EQ(3, db.getRegionRefreshGeneration(regionID));
+}
+
+TEST(OfflineDatabase, RefreshPendingDefinitionIsNotVisibleUntilComplete) {
+    OfflineDatabase db(":memory:", fixture::tileServerOptions);
+
+    OfflineTilePyramidRegionDefinition definition{
+        "maptiler://maps/style", LatLngBounds::hull({1, 2}, {3, 4}), 5, 6, 2.0, true};
+    OfflineRegionMetadata metadata{{1, 2, 3}};
+
+    auto region = db.createRegion(definition, metadata);
+    const auto regionID = region->getID();
+
+    auto changed = definition;
+    changed.styleURL = "maptiler://maps/style_next";
+    EXPECT_TRUE(db.refreshRegion(regionID, changed) == nullptr);
+
+    // The live definition stays visible through every listing until the refresh completes.
+    EXPECT_EQ("maptiler://maps/style",
+              std::visit([](const auto& def) { return def.styleURL; }, db.getRegionDefinition(regionID).value()));
+    EXPECT_EQ("maptiler://maps/style",
+              std::visit([](const auto& def) { return def.styleURL; }, db.getRegion(regionID).value()->getDefinition()));
+    auto regions = db.listRegions();
+    ASSERT_TRUE(regions);
+    ASSERT_EQ(1u, regions->size());
+    EXPECT_EQ("maptiler://maps/style",
+              std::visit([](const auto& def) { return def.styleURL; }, regions->front().getDefinition()));
+    EXPECT_EQ("maptiler://maps/style_next",
+              std::visit([](const auto& def) { return def.styleURL; }, db.getRegionDownloadDefinition(regionID).value()));
+
+    // An interrupted refresh keeps the pending definition, so the next download still uses it.
+    EXPECT_TRUE(db.clearRegionRefresh(regionID) == nullptr);
+    EXPECT_EQ("maptiler://maps/style_next",
+              std::visit([](const auto& def) { return def.styleURL; }, db.getRegionDefinition(regionID).value()));
+}
+
+TEST(OfflineDatabase, RefreshGenerationForDownload) {
+    OfflineDatabase db(":memory:", fixture::tileServerOptions);
+
+    OfflineTilePyramidRegionDefinition definition{
+        "maptiler://maps/style", LatLngBounds::hull({1, 2}, {3, 4}), 5, 6, 2.0, true};
+    auto region = db.createRegion(definition, OfflineRegionMetadata{{1, 2, 3}});
+    const auto regionID = region->getID();
+
+    // A normal download has no refresh generation to acquire.
+    EXPECT_EQ(0, db.acquireRegionRefreshGeneration(regionID));
+
+    EXPECT_TRUE(db.refreshRegion(regionID, definition) == nullptr);
+    EXPECT_EQ(1, db.acquireRegionRefreshGeneration(regionID));
+    EXPECT_EQ(1, db.getRegionRefreshGeneration(regionID));
+
+    // An explicit bump renews the generation timestamp as well, so the new generation is current.
+    EXPECT_EQ(2, db.bumpRegionRefreshGeneration(regionID));
+    EXPECT_EQ(2, db.acquireRegionRefreshGeneration(regionID));
+}
+
+TEST(OfflineDatabase, TEST_REQUIRES_WRITE(RefreshGenerationExpiresInDatabase)) {
+    using namespace std::chrono_literals;
+    deleteDatabaseFiles();
+
+    Response response;
+    response.noContent = true;
+    response.mustRevalidate = false;
+    response.expires = util::now() + 1h;
+
+    OfflineTilePyramidRegionDefinition definition{
+        "maptiler://maps/style", LatLngBounds::hull({1, 2}, {3, 4}), 5, 6, 2.0, true};
+    OfflineDatabase db(filename, fixture::tileServerOptions);
+    auto region = db.createRegion(definition, OfflineRegionMetadata{{1, 2, 3}});
+    const auto regionID = region->getID();
+
+    const Resource tile = Resource::tile(
+        "maptiler://tiles/tiles/tile_refresh_old", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+    EXPECT_TRUE(db.refreshRegion(regionID, definition) == nullptr);
+    EXPECT_EQ(1, db.getRegionRefreshGeneration(regionID));
+    db.putRegionResource(regionID, tile, response);
+    EXPECT_TRUE(db.isRegionResourceRefreshed(regionID, tile, 1));
+
+    // Age the generation past the six-month lifetime.
+    {
+        mapbox::sqlite::Database raw = mapbox::sqlite::Database::open(filename, mapbox::sqlite::ReadWriteCreate);
+        raw.setBusyTimeout(Milliseconds(1000));
+        raw.exec("UPDATE regions SET refresh_generation_at = refresh_generation_at - " +
+                 std::to_string(Seconds(60 * 60 * 24 * 200).count()));
+    }
+
+    // Resuming the same definition starts a new generation and the old marker no longer skips.
+    EXPECT_TRUE(db.refreshRegion(regionID, definition) == nullptr);
+    EXPECT_EQ(2, db.getRegionRefreshGeneration(regionID));
+    EXPECT_FALSE(db.isRegionResourceRefreshed(regionID, tile, 2));
+
+    // Acquiring the generation of an expired run renews it as well.
+    {
+        mapbox::sqlite::Database raw = mapbox::sqlite::Database::open(filename, mapbox::sqlite::ReadWriteCreate);
+        raw.setBusyTimeout(Milliseconds(1000));
+        raw.exec("UPDATE regions SET refresh_generation_at = refresh_generation_at - " +
+                 std::to_string(Seconds(60 * 60 * 24 * 200).count()));
+    }
+    EXPECT_EQ(3, db.acquireRegionRefreshGeneration(regionID));
     EXPECT_EQ(3, db.getRegionRefreshGeneration(regionID));
 }
 
@@ -1076,12 +1187,14 @@ TEST(OfflineDatabase, TEST_REQUIRES_WRITE(MigrateFromV8Schema)) {
         mapbox::sqlite::Database raw = mapbox::sqlite::Database::open(filename, mapbox::sqlite::ReadWriteCreate);
         raw.setBusyTimeout(Milliseconds(1000));
         raw.exec("ALTER TABLE regions DROP COLUMN refresh_generation");
+        raw.exec("ALTER TABLE regions DROP COLUMN pending_definition");
+        raw.exec("ALTER TABLE regions DROP COLUMN refresh_generation_at");
         raw.exec("ALTER TABLE region_resources DROP COLUMN refreshed_generation");
         raw.exec("ALTER TABLE region_tiles DROP COLUMN refreshed_generation");
         raw.exec("PRAGMA user_version = 8");
     }
 
-    // Reopening migrates the database to schema 9 instead of treating it as current.
+    // Reopening migrates the database to the current schema instead of treating it as current.
     OfflineDatabase db(filename, fixture::tileServerOptions);
     EXPECT_EQ(9, databaseUserVersion(filename));
 

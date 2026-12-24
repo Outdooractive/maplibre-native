@@ -320,6 +320,176 @@ TEST(OfflineDownload, RefreshResumeRestartsWhenStyleChanged) {
     EXPECT_FALSE(test.db.isRegionResourceRefreshed(region->getID(), tile, 1));
 }
 
+TEST(OfflineDownload, RefreshResumeRevalidatesChangedTileJSON) {
+    OfflineTest test;
+    auto region = test.createRegion();
+    ASSERT_TRUE(region);
+
+    const OfflineTilePyramidRegionDefinition definition{
+        "http://127.0.0.1:3000/style.json", LatLngBounds::world(), 0.0, 0.0, 1.0, true};
+    ASSERT_TRUE(test.db.refreshRegion(region->getID(), definition) == nullptr);
+
+    const std::string styleData = R"({"version":8,"sources":{"water":{"type":"vector","url":"http://127.0.0.1:3000/tiles.json"}},"layers":[{"id":"fill","type":"fill","source":"water","source-layer":"water"}]})";
+    const std::string oldTilesData = R"({"tilejson":"2.0.0","tiles":["http://127.0.0.1:3000/old/{z}-{x}-{y}.vector.pbf"],"minzoom":0,"maxzoom":0})";
+    const std::string newTilesData = R"({"tilejson":"2.0.0","tiles":["http://127.0.0.1:3000/new/{z}-{x}-{y}.vector.pbf"],"minzoom":0,"maxzoom":0})";
+
+    auto dataResponse = [](const std::string& data) {
+        Response response;
+        response.data = std::make_shared<std::string>(data);
+        return response;
+    };
+
+    const Resource style = Resource::style("http://127.0.0.1:3000/style.json");
+    const Resource source = Resource::source("http://127.0.0.1:3000/tiles.json");
+    const Resource oldTile = Resource::tile(
+        "http://127.0.0.1:3000/old/{z}-{x}-{y}.vector.pbf", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+
+    // Simulate a refresh that was interrupted after it fetched the style, the TileJSON and its tile.
+    test.db.putRegionResource(region->getID(), style, dataResponse(styleData));
+    test.db.putRegionResource(region->getID(), source, dataResponse(oldTilesData));
+    test.db.putRegionResource(region->getID(), oldTile, dataResponse("old tile"));
+
+    bool requestedSource = false;
+    bool requestedOldTile = false;
+    bool requestedNewTile = false;
+    test.fileSource.styleResponse = [&](const Resource&) { return dataResponse(styleData); };
+    test.fileSource.sourceResponse = [&](const Resource&) {
+        requestedSource = true;
+        return dataResponse(newTilesData);
+    };
+    test.fileSource.tileResponse = [&](const Resource& resource) {
+        const auto& templateURL = resource.tileData->urlTemplate;
+        if (templateURL.find("/old/") != std::string::npos) requestedOldTile = true;
+        if (templateURL.find("/new/") != std::string::npos) requestedNewTile = true;
+        return dataResponse("tile");
+    };
+
+    OfflineDownload download(region->getID(), definition, test.db, test.fileSource);
+
+    auto observer = std::make_unique<MockObserver>();
+    observer->statusChangedFn = [&](OfflineRegionStatus status) {
+        if (status.complete() && status.downloadState == OfflineRegionDownloadState::Inactive) {
+            EXPECT_EQ(3u, status.completedResourceCount);
+            EXPECT_EQ(1u, status.completedTileCount);
+            test.loop.stop();
+        }
+    };
+
+    download.setObserver(std::move(observer));
+    download.setState(OfflineRegionDownloadState::Active);
+
+    test.loop.run();
+
+    // The unchanged style preserves the generation until the changed TileJSON is seen; the source
+    // change then starts the next generation so the old tile is not skipped and the new template
+    // is requested.
+    EXPECT_TRUE(requestedSource);
+    EXPECT_FALSE(requestedOldTile);
+    EXPECT_TRUE(requestedNewTile);
+    const Resource newTile = Resource::tile(
+        "http://127.0.0.1:3000/new/{z}-{x}-{y}.vector.pbf", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+    EXPECT_FALSE(test.db.isRegionResourceRefreshed(region->getID(), oldTile, 2));
+    EXPECT_TRUE(test.db.isRegionResourceRefreshed(region->getID(), source, 2));
+    EXPECT_TRUE(test.db.isRegionResourceRefreshed(region->getID(), newTile, 2));
+}
+
+TEST(OfflineDownload, RefreshPromotesPendingDefinitionOnlyOnCompletion) {
+    OfflineTest test;
+    const OfflineTilePyramidRegionDefinition liveDefinition{
+        "http://127.0.0.1:3000/style_live.json", LatLngBounds::world(), 0.0, 0.0, 1.0, false};
+    const OfflineTilePyramidRegionDefinition targetDefinition{
+        "http://127.0.0.1:3000/style_next.json", LatLngBounds::world(), 0.0, 0.0, 1.0, false};
+
+    auto region = test.db.createRegion(liveDefinition, {});
+    ASSERT_TRUE(region);
+    ASSERT_TRUE(test.db.refreshRegion(region->getID(), targetDefinition) == nullptr);
+
+    auto styleURL = [](const OfflineRegionDefinition& definition) {
+        return std::visit([](const auto& def) { return def.styleURL; }, definition);
+    };
+    EXPECT_EQ("http://127.0.0.1:3000/style_live.json",
+              styleURL(test.db.getRegionDefinition(region->getID()).value()));
+    EXPECT_EQ("http://127.0.0.1:3000/style_next.json",
+              styleURL(test.db.getRegionDownloadDefinition(region->getID()).value()));
+
+    OfflineDownload download(region->getID(),
+                             test.db.getRegionDownloadDefinition(region->getID()).value(),
+                             test.db,
+                             test.fileSource);
+    test.fileSource.styleResponse = [&](const Resource& resource) {
+        EXPECT_EQ("http://127.0.0.1:3000/style_next.json", resource.url);
+        return test.response("empty.style.json");
+    };
+
+    auto observer = std::make_unique<MockObserver>();
+    observer->statusChangedFn = [&](OfflineRegionStatus status) {
+        if (status.complete() && status.downloadState == OfflineRegionDownloadState::Inactive) {
+            test.loop.stop();
+        }
+    };
+
+    download.setObserver(std::move(observer));
+    download.setState(OfflineRegionDownloadState::Active);
+
+    test.loop.run();
+
+    EXPECT_FALSE(test.db.getRegionRefresh(region->getID()));
+    EXPECT_EQ("http://127.0.0.1:3000/style_next.json",
+              styleURL(test.db.getRegionDefinition(region->getID()).value()));
+}
+
+TEST(OfflineDownload, RefreshMissingStyleKeepsLiveDefinitionAndMarker) {
+    OfflineTest test;
+    const OfflineTilePyramidRegionDefinition liveDefinition{
+        "http://127.0.0.1:3000/style_live.json", LatLngBounds::world(), 0.0, 0.0, 1.0, false};
+    const OfflineTilePyramidRegionDefinition targetDefinition{
+        "http://127.0.0.1:3000/style_missing.json", LatLngBounds::world(), 0.0, 0.0, 1.0, false};
+
+    auto region = test.db.createRegion(liveDefinition, {});
+    ASSERT_TRUE(region);
+    ASSERT_TRUE(test.db.refreshRegion(region->getID(), targetDefinition) == nullptr);
+
+    test.fileSource.styleResponse = [&](const Resource&) {
+        Response response;
+        response.error = std::make_unique<Response::Error>(Response::Error::Reason::NotFound, "Not Found");
+        return response;
+    };
+
+    OfflineDownload download(region->getID(), targetDefinition, test.db, test.fileSource);
+
+    bool sawError = false;
+    bool stopped = false;
+    auto observer = std::make_unique<MockObserver>();
+    observer->responseErrorFn = [&](Response::Error error) {
+        if (error.reason == Response::Error::Reason::NotFound) sawError = true;
+    };
+    observer->statusChangedFn = [&](OfflineRegionStatus status) {
+        if (status.downloadState == OfflineRegionDownloadState::Inactive) {
+            EXPECT_FALSE(status.complete());
+            EXPECT_EQ(1u, status.requiredResourceCount);
+            EXPECT_EQ(0u, status.completedResourceCount);
+            stopped = true;
+            test.loop.stop();
+        }
+    };
+
+    download.setObserver(std::move(observer));
+    download.setState(OfflineRegionDownloadState::Active);
+
+    test.loop.run();
+
+    // A missing stylesheet fails the refresh instead of completing it: the old definition stays
+    // live and the pending target stays queued for a later retry.
+    EXPECT_TRUE(sawError);
+    EXPECT_TRUE(stopped);
+    EXPECT_TRUE(test.db.getRegionRefresh(region->getID()));
+    EXPECT_EQ("http://127.0.0.1:3000/style_live.json",
+              std::visit([](const auto& def) { return def.styleURL; }, test.db.getRegionDefinition(region->getID()).value()));
+    EXPECT_EQ("http://127.0.0.1:3000/style_missing.json",
+              std::visit([](const auto& def) { return def.styleURL; },
+                         test.db.getRegionDownloadDefinition(region->getID()).value()));
+}
+
 TEST(OfflineDownload, GeoJSONSource) {
     OfflineTest test;
     auto region = test.createRegion();

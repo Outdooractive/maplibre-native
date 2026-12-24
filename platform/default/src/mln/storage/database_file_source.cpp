@@ -165,20 +165,24 @@ public:
     void refreshRegion(int64_t regionID,
                        const OfflineRegionDefinition& definition,
                        const std::function<void(std::exception_ptr)>& callback) {
-        // Dropping the cached download would destroy an active download mid-flight and leave the
+        // Resetting a cached download would destroy an active download mid-flight and leave the
         // region half-refreshed. Callers are expected to wait for the download to finish; refuse
         // instead of risking the region.
-        if (auto it = downloads.find(regionID); it != downloads.end()) {
-            if (it->second->getStatus().downloadState == OfflineRegionDownloadState::Active) {
-                callback(std::make_exception_ptr(
-                    std::runtime_error("Cannot refresh a region while its download is active")));
-                return;
-            }
+        auto it = downloads.find(regionID);
+        if (it != downloads.end() && it->second->getStatus().downloadState == OfflineRegionDownloadState::Active) {
+            callback(std::make_exception_ptr(
+                std::runtime_error("Cannot refresh a region while its download is active")));
+            return;
         }
 
-        // Drop the cached download so the next activation reads the new definition and the marker.
-        downloads.erase(regionID);
-        callback(db->refreshRegion(regionID, definition));
+        auto error = db->refreshRegion(regionID, definition);
+        if (!error && it != downloads.end()) {
+            // Re-target the cached download while keeping its observer: dropping the instance would
+            // silently detach the observer from every later status notification. The pending
+            // definition is stored in the database, so a download created later reads it directly.
+            it->second->resetForRefresh(definition);
+        }
+        callback(error);
     }
 
     void setRegionObserver(int64_t regionID, std::unique_ptr<OfflineRegionObserver> observer) {
@@ -206,7 +210,7 @@ private:
         if (it != downloads.end()) {
             return it->second.get();
         }
-        auto definition = db->getRegionDefinition(regionID);
+        auto definition = db->getRegionDownloadDefinition(regionID);
         if (!definition) {
             return unexpected<std::exception_ptr>(definition.error());
         }

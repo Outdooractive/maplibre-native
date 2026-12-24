@@ -128,10 +128,18 @@ CREATE TABLE regions (
                                                     -- are fetched again and overwritten in place instead of
                                                     -- being skipped.
 
-  refresh_generation INTEGER NOT NULL DEFAULT 0     -- Identifies the refresh run. A resource whose usage row
+  refresh_generation INTEGER NOT NULL DEFAULT 0,    -- Identifies the refresh run. A resource whose usage row
                                                     -- carries this generation was already fetched for the
                                                     -- region in the current run and is not fetched again when
                                                     -- an interrupted refresh resumes.
+
+  pending_definition TEXT,                          -- JSON definition of the style generation being refreshed,
+                                                    -- or NULL. The live definition stays visible to clients
+                                                    -- until the refresh completes and promotes this one.
+
+  refresh_generation_at INTEGER NOT NULL DEFAULT 0  -- Start time of the refresh generation. A run resumed after
+                                                    -- the tile lifetime starts a new generation so expired
+                                                    -- resources are revalidated instead of skipped.
 );
 
 --

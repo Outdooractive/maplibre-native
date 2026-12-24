@@ -351,13 +351,15 @@ MLN_EXPORT
 - (void)invalidatePack:(MLNOfflinePack *)pack
     withCompletionHandler:(void (^)(NSError *_Nullable))completion;
 /**
- Refreshes an offline pack: points it at a new style generation and downloads its resources again,
+ Refreshes an offline pack: queues a new style generation and downloads its resources again,
  overwriting them in place.
 
  Unlike `-invalidatePack:withCompletionHandler:`, this never marks the stored resources unusable.
  The pack stays readable offline while the refresh runs, and an interrupted refresh simply leaves a
- mix of old and new resources. Resources are requested conditionally, so those that did not change
- cost a 304 response and no bytes.
+ mix of old and new resources. The new style generation is promoted to the pack's definition only
+ after the refresh completes successfully; an interrupted refresh keeps exposing the old generation.
+ Resources are requested conditionally, so those that did not change cost a 304 response and no
+ bytes.
 
  The refresh runs when the pack is resumed. Progress and completion are reported as for a normal
  download.

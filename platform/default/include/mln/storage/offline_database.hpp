@@ -75,18 +75,29 @@ public:
 
     /// Re-points a region at a new style generation and marks it for a refresh.
     ///
-    /// The refresh fetches the region's stored resources again and overwrites them in place. It
-    /// never marks them unusable, so the region stays readable offline while it runs.
+    /// The target definition is stored as the pending definition rather than replacing the live
+    /// definition. Clients keep seeing the live definition until the refresh completes and
+    /// promotes the pending one, so an interrupted refresh never exposes resources that have not
+    /// been downloaded yet. The refresh fetches the region's stored resources again and overwrites
+    /// them in place. It never marks them unusable, so the region stays readable offline while it
+    /// runs.
     std::exception_ptr refreshRegion(int64_t regionID, const OfflineRegionDefinition&);
 
     /// Whether the region is marked for a refresh.
     bool getRegionRefresh(int64_t regionID);
 
-    /// Clears the refresh marker once a refresh has completed.
+    /// Clears the refresh marker once a refresh has completed and atomically promotes the pending
+    /// definition to the live definition.
     std::exception_ptr clearRegionRefresh(int64_t regionID);
 
     /// The generation of the refresh currently running for the region, 0 when it is not refreshing.
     int64_t getRegionRefreshGeneration(int64_t regionID);
+
+    /// The refresh generation a download should use for the region, 0 when it is not refreshing.
+    ///
+    /// Starts a new generation when the previous one is older than the tile lifetime, so a run
+    /// resumed long after it was interrupted revalidates its resources instead of skipping them.
+    int64_t acquireRegionRefreshGeneration(int64_t regionID);
 
     /// Whether the resource was already fetched for the region in the given refresh generation.
     bool isRegionResourceRefreshed(int64_t regionID, const Resource&, int64_t refreshGeneration);
@@ -102,6 +113,11 @@ public:
     void putRegionResources(int64_t regionID, const std::list<std::tuple<Resource, Response>>&, OfflineRegionStatus&);
 
     expected<OfflineRegionDefinition, std::exception_ptr> getRegionDefinition(int64_t regionID);
+
+    /// The definition a region's download should use: the pending target definition while a
+    /// refresh is in progress, otherwise the live definition.
+    expected<OfflineRegionDefinition, std::exception_ptr> getRegionDownloadDefinition(int64_t regionID);
+
     expected<OfflineRegionStatus, std::exception_ptr> getRegionCompletedStatus(int64_t regionID);
 
     std::exception_ptr setMaximumAmbientCacheSize(uint64_t);

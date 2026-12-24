@@ -16,6 +16,14 @@
 
 namespace mln {
 
+namespace {
+
+// A refresh generation older than the global tile lifetime would skip resources that are due
+// for revalidation, so resuming it starts a new generation instead.
+constexpr Seconds kRefreshGenerationLifetime = Seconds(60 * 60 * 24 * 30 * 6);
+
+} // namespace
+
 // Single-point transformer for offline storage keys. For sources where the URL is
 // not enough to guarantee uniqueness (eg. PMTiles where all requests resolve to
 // the same URL), this function creates a synthetic key based on the requested
@@ -281,6 +289,11 @@ void OfflineDatabase::migrateToVersion9() {
     mapbox::sqlite::Transaction transaction(*db);
     db->exec(
         "ALTER TABLE regions ADD COLUMN refresh_generation INTEGER NOT NULL "
+        "DEFAULT 0");
+    db->exec(
+        "ALTER TABLE regions ADD COLUMN pending_definition TEXT");
+    db->exec(
+        "ALTER TABLE regions ADD COLUMN refresh_generation_at INTEGER NOT NULL "
         "DEFAULT 0");
     db->exec(
         "ALTER TABLE region_resources ADD COLUMN refreshed_generation INTEGER "
@@ -899,11 +912,13 @@ std::exception_ptr OfflineDatabase::refreshRegion(int64_t regionID,
                                                   const OfflineRegionDefinition& definition) try {
     checkFlags();
 
+    const auto now = util::now();
     int64_t refreshGeneration = 0;
+    Timestamp generationAt = now;
     {
         // clang-format off
         mapbox::sqlite::Query query{ getStatement(
-            "SELECT refresh, refresh_generation, definition "
+            "SELECT refresh, refresh_generation, refresh_generation_at, pending_definition, definition "
             "FROM regions "
             "WHERE id = ?1 "
         ) };
@@ -912,19 +927,32 @@ std::exception_ptr OfflineDatabase::refreshRegion(int64_t regionID,
         if (query.run()) {
             const bool refreshing = query.get<int64_t>(0) != 0;
             refreshGeneration = query.get<int64_t>(1);
+            generationAt = query.get<Timestamp>(2);
+            const auto pendingDefinition = query.get<std::optional<std::string>>(3);
+            const auto liveDefinition = query.get<std::string>(4);
 
             bool sameDefinition = false;
             try {
-                const auto previous = decodeOfflineRegionDefinition(query.get<std::string>(2));
+                // While a refresh is in progress, its target lives in the pending definition.
+                // A refresh marker from an older schema has only the live definition; treat that
+                // as the target so resuming it still keeps the generation.
+                const auto previous = decodeOfflineRegionDefinition(
+                    (refreshing && pendingDefinition && !pendingDefinition->empty()) ? *pendingDefinition
+                                                                                     : liveDefinition);
                 sameDefinition = encodeOfflineRegionDefinition(previous) == encodeOfflineRegionDefinition(definition);
             } catch (...) {
                 // A malformed stored definition is replaced by the refresh, which counts as a new run.
             }
 
+            const bool generationExpired = generationAt.time_since_epoch().count() <= 0
+                                           || now - generationAt >= kRefreshGenerationLifetime;
+
             // Resuming keeps the generation so the resources fetched by the interrupted run are
-            // skipped; a new refresh, or one with a changed definition, starts the next generation.
-            if (!refreshing || !sameDefinition) {
+            // skipped; a new refresh, one with a changed definition, or one resumed after the
+            // generation expired starts the next generation.
+            if (!refreshing || !sameDefinition || generationExpired) {
                 ++refreshGeneration;
+                generationAt = now;
             }
         }
     }
@@ -933,13 +961,14 @@ std::exception_ptr OfflineDatabase::refreshRegion(int64_t regionID,
     // clang-format off
     mapbox::sqlite::Query query{ getStatement(
         "UPDATE regions "
-        "SET definition = ?1, refresh = 1, refresh_generation = ?3 "
+        "SET pending_definition = ?1, refresh = 1, refresh_generation = ?3, refresh_generation_at = ?4 "
         "WHERE id = ?2 "
     ) };
     // clang-format on
     query.bind(1, encodeOfflineRegionDefinition(definition));
     query.bind(2, regionID);
     query.bind(3, refreshGeneration);
+    query.bind(4, generationAt);
     query.run();
     transaction.commit();
 
@@ -968,7 +997,11 @@ std::exception_ptr OfflineDatabase::clearRegionRefresh(int64_t regionID) try {
     mapbox::sqlite::Transaction transaction(*db);
     // clang-format off
     mapbox::sqlite::Query query{ getStatement(
-        "UPDATE regions SET refresh = 0 WHERE id = ?"
+        "UPDATE regions "
+        "SET definition = COALESCE(pending_definition, definition), "
+        "    pending_definition = NULL, "
+        "    refresh = 0 "
+        "WHERE id = ?1"
     ) };
     // clang-format on
     query.bind(1, regionID);
@@ -1063,17 +1096,67 @@ int64_t OfflineDatabase::bumpRegionRefreshGeneration(int64_t regionID) try {
     // clang-format off
     mapbox::sqlite::Query query{ getStatement(
         "UPDATE regions "
-        "SET refresh_generation = refresh_generation + 1 "
+        "SET refresh_generation = refresh_generation + 1, refresh_generation_at = ?2 "
         "WHERE id = ?1 AND refresh != 0 "
     ) };
     // clang-format on
     query.bind(1, regionID);
+    query.bind(2, util::now());
     query.run();
     transaction.commit();
 
     return getRegionRefreshGeneration(regionID);
 } catch (...) {
     handleError("bump region refresh generation");
+    return 0;
+}
+
+int64_t OfflineDatabase::acquireRegionRefreshGeneration(int64_t regionID) try {
+    checkFlags();
+
+    int64_t refreshGeneration = 0;
+    Timestamp generationAt;
+    {
+        // clang-format off
+        mapbox::sqlite::Query query{ getStatement(
+            "SELECT refresh, refresh_generation, refresh_generation_at "
+            "FROM regions "
+            "WHERE id = ?1 "
+        ) };
+        // clang-format on
+        query.bind(1, regionID);
+        if (!query.run() || query.get<int64_t>(0) == 0) {
+            return 0;
+        }
+
+        refreshGeneration = query.get<int64_t>(1);
+        generationAt = query.get<Timestamp>(2);
+    }
+
+    const bool generationExpired = refreshGeneration <= 0
+                                   || generationAt.time_since_epoch().count() <= 0
+                                   || util::now() - generationAt >= kRefreshGenerationLifetime;
+    if (!generationExpired) {
+        return refreshGeneration;
+    }
+
+    mapbox::sqlite::Transaction transaction(*db);
+    // clang-format off
+    mapbox::sqlite::Query query{ getStatement(
+        "UPDATE regions "
+        "SET refresh_generation = ?1, refresh_generation_at = ?2 "
+        "WHERE id = ?3 AND refresh != 0 "
+    ) };
+    // clang-format on
+    query.bind(1, refreshGeneration + 1);
+    query.bind(2, util::now());
+    query.bind(3, regionID);
+    query.run();
+    transaction.commit();
+
+    return refreshGeneration + 1;
+} catch (...) {
+    handleError("acquire region refresh generation");
     return 0;
 }
 
@@ -1529,6 +1612,24 @@ expected<OfflineRegionDefinition, std::exception_ptr> OfflineDatabase::getRegion
     return decodeOfflineRegionDefinition(query.get<std::string>(0));
 } catch (...) {
     handleError("load region");
+    return unexpected<std::exception_ptr>(std::current_exception());
+}
+
+expected<OfflineRegionDefinition, std::exception_ptr> OfflineDatabase::getRegionDownloadDefinition(
+    int64_t regionID) try {
+    // clang-format off
+    mapbox::sqlite::Query query{getStatement(
+        "SELECT CASE WHEN refresh != 0 AND pending_definition IS NOT NULL "
+        "            THEN pending_definition ELSE definition END "
+        "FROM regions WHERE id = ?1"
+    )};
+    // clang-format on
+    query.bind(1, regionID);
+    query.run();
+
+    return decodeOfflineRegionDefinition(query.get<std::string>(0));
+} catch (...) {
+    handleError("load region download definition");
     return unexpected<std::exception_ptr>(std::current_exception());
 }
 

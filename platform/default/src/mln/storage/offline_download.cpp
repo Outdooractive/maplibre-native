@@ -116,7 +116,7 @@ OfflineDownload::OfflineDownload(int64_t id_,
       offlineDatabase(offlineDatabase_),
       onlineFileSource(onlineFileSource_) {
     refreshing = offlineDatabase.getRegionRefresh(id);
-    refreshGeneration = offlineDatabase.getRegionRefreshGeneration(id);
+    refreshGeneration = refreshing ? offlineDatabase.acquireRegionRefreshGeneration(id) : 0;
     setObserver(nullptr);
 }
 
@@ -124,6 +124,20 @@ OfflineDownload::~OfflineDownload() = default;
 
 void OfflineDownload::setObserver(std::unique_ptr<OfflineRegionObserver> observer_) {
     observer = observer_ ? std::move(observer_) : std::make_unique<OfflineRegionObserver>();
+}
+
+void OfflineDownload::resetForRefresh(OfflineRegionDefinition definition_) {
+    assert(status.downloadState == OfflineRegionDownloadState::Inactive);
+
+    definition = std::move(definition_);
+    status = OfflineRegionStatus();
+    requiredSourceURLs.clear();
+    resourcesRemaining.clear();
+    resourcesToBeMarkedAsUsed.clear();
+    buffer.clear();
+    requests.clear();
+    refreshing = offlineDatabase.getRegionRefresh(id);
+    refreshGeneration = refreshing ? offlineDatabase.acquireRegionRefreshGeneration(id) : 0;
 }
 
 void OfflineDownload::setState(OfflineRegionDownloadState state) {
@@ -256,6 +270,11 @@ void OfflineDownload::activateDownload() {
     status = OfflineRegionStatus();
     status.downloadState = OfflineRegionDownloadState::Active;
     status.requiredResourceCount++;
+
+    // A cached download can be activated again after an interruption. Re-read the refresh state
+    // from the database so a resumed run uses the current generation, renewing it when it expired.
+    refreshing = offlineDatabase.getRegionRefresh(id);
+    refreshGeneration = refreshing ? offlineDatabase.acquireRegionRefreshGeneration(id) : 0;
 
     auto styleResource = Resource::style(std::visit([](auto& reg) { return reg.styleURL; }, definition));
     styleResource.setPriority(Resource::Priority::Low);
@@ -496,10 +515,12 @@ void OfflineDownload::ensureResource(Resource&& resource, std::function<void(Res
         requests.erase(workRequestsIt);
         const auto resourceKind = resource.kind;
 
-        // A resource this refresh already fetched before it was interrupted is current: count it
-        // from the database instead of fetching and revalidating it again. The style is always
-        // revalidated so a style deploy that happened during the interruption is noticed below.
-        if (refreshing && resourceKind != Resource::Kind::Style &&
+        // The style and TileJSON source control which resources a refresh enumerates, so they are
+        // always revalidated and may restart the generation below. Other resources this refresh
+        // already fetched before it was interrupted are current: count them from the database
+        // instead of fetching and revalidating them again.
+        const bool definesResources = resourceKind == Resource::Kind::Style || resourceKind == Resource::Kind::Source;
+        if (refreshing && !definesResources &&
             offlineDatabase.isRegionResourceRefreshed(id, resource, refreshGeneration)) {
             if (auto stored = offlineDatabase.getRegionResource(resource)) {
                 if (callback) {
@@ -573,8 +594,16 @@ void OfflineDownload::ensureResource(Resource&& resource, std::function<void(Res
             if (onlineResponse.error) {
                 observer->responseError(*onlineResponse.error);
                 if (onlineResponse.error->reason == Response::Error::Reason::NotFound) {
-                    // On error 404, we skip this request and go further.
                     requests.erase(fileRequestsIt);
+                    if (refreshing && resourceKind == Resource::Kind::Style) {
+                        // Without its stylesheet a refresh cannot complete and must not promote its
+                        // pending definition. Stop the run and keep the old, usable generation
+                        // intact; the refresh marker stays so a later run can retry.
+                        setState(OfflineRegionDownloadState::Inactive);
+                        return;
+                    }
+
+                    // On error 404, we skip this request and go further.
                     assert(status.requiredResourceCount > 0);
                     status.requiredResourceCount--;
                     continueDownload();
@@ -604,10 +633,11 @@ void OfflineDownload::ensureResource(Resource&& resource, std::function<void(Res
                 return;
             }
 
-            // A refreshed style may point at new sources or tiles. When its content changed while
-            // the refresh was interrupted, the resources fetched by the earlier run are no longer
-            // current: start the next generation so none of them is skipped.
-            if (refreshing && resourceKind == Resource::Kind::Style && storedResource &&
+            // A refreshed style or TileJSON source may point at new sources or tiles. When its
+            // content changed while the refresh was interrupted, the resources fetched by the
+            // earlier run are no longer current: start the next generation so none of them is
+            // skipped.
+            if (refreshing && definesResources && storedResource &&
                 !hasSameData(storedResource->first, onlineResponse)) {
                 if (auto newGeneration = offlineDatabase.bumpRegionRefreshGeneration(id); newGeneration > 0) {
                     refreshGeneration = newGeneration;

@@ -34,6 +34,10 @@ public:
     void setObserver(std::unique_ptr<OfflineRegionObserver>);
     void setState(OfflineRegionDownloadState);
 
+    /// Re-targets an inactive download for a refresh, keeping its observer. Used when a refresh
+    /// is requested for a region whose download is cached in memory.
+    void resetForRefresh(OfflineRegionDefinition);
+
     OfflineRegionStatus getStatus() const;
 
 private:

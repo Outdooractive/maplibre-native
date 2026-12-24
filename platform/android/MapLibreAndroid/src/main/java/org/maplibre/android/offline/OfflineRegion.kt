@@ -388,13 +388,14 @@ class OfflineRegion @Keep private constructor(offlineRegionPtr: Long, fileSource
     }
 
     /**
-     * Refresh the region: point it at [styleURL] and download its resources again, overwriting
-     * them in place.
+     * Refresh the region: queue [styleURL] as the next style generation and download its resources
+     * again, overwriting them in place.
      *
      * Unlike [invalidate], the stored resources are never marked unusable. The region stays
      * readable offline while the refresh runs, and an interrupted refresh leaves a mix of old and
-     * new resources. Resources are requested conditionally, so unchanged ones cost a 304 response
-     * and no bytes.
+     * new resources. The new style generation is promoted to the region's definition only after
+     * the refresh completes successfully; an interrupted refresh keeps the old generation.
+     * Resources are requested conditionally, so unchanged ones cost a 304 response and no bytes.
      *
      * The refresh runs when the download state is set to active.
      *
