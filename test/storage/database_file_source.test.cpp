@@ -6,7 +6,12 @@
 #include <mln/util/run_loop.hpp>
 #include <mln/util/timer.hpp>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
+#include <exception>
+#include <future>
+#include <memory>
 #include <random>
 #include <string>
 
@@ -190,4 +195,121 @@ TEST(DatabaseFileSource, CancelledRequestDoesNotRefreshTheCache) {
 
     dbfs.reset();
     std::remove(path.c_str());
+}
+
+
+namespace {
+
+const OfflineTilePyramidRegionDefinition refreshLiveDefinition{
+    "http://127.0.0.1:3000/style_live.json", LatLngBounds::world(), 0.0, 0.0, 1.0, false};
+const OfflineTilePyramidRegionDefinition refreshTargetDefinition{
+    "http://127.0.0.1:3000/style_next.json", LatLngBounds::world(), 0.0, 0.0, 1.0, false};
+
+class RefreshStatusObserver final : public OfflineRegionObserver {
+public:
+    void statusChanged(OfflineRegionStatus status) override {
+        lastState.store(static_cast<int>(status.downloadState));
+        if (status.downloadState == OfflineRegionDownloadState::Active && !reportedActive.exchange(true)) {
+            activePromise.set_value();
+        }
+    }
+
+    std::atomic<int> lastState{-1};
+    std::atomic<bool> reportedActive{false};
+    std::promise<void> activePromise;
+};
+
+std::shared_ptr<DatabaseFileSource> makeDatabaseFileSource(const std::string& path) {
+    std::remove(path.c_str());
+    std::remove((path + "-journal").c_str());
+    std::remove((path + "-wal").c_str());
+    return std::static_pointer_cast<DatabaseFileSource>(
+        FileSourceManager::get()->getFileSource(FileSourceType::Database, ResourceOptions{}.withCachePath(path)));
+}
+
+OfflineRegion createRegion(DatabaseFileSource& dbfs, const OfflineRegionDefinition& definition) {
+    std::promise<OfflineRegion> created;
+    dbfs.createOfflineRegion(definition, {}, [&](expected<OfflineRegion, std::exception_ptr> result) {
+        if (!result) {
+            created.set_exception(result.error());
+        } else {
+            created.set_value(std::move(*result));
+        }
+    });
+    return created.get_future().get();
+}
+
+std::exception_ptr refreshRegion(DatabaseFileSource& dbfs,
+                                 const OfflineRegion& region,
+                                 const OfflineRegionDefinition& definition) {
+    std::promise<std::exception_ptr> refreshed;
+    dbfs.refreshOfflineRegion(region, definition, [&](std::exception_ptr error) {
+        refreshed.set_value(std::move(error));
+    });
+    return refreshed.get_future().get();
+}
+
+} // namespace
+
+TEST(DatabaseFileSource, RefreshIsRejectedWhileDownloadIsActive) {
+    const std::string path = "test/fixtures/offline_database/refresh_guard.db";
+    auto dbfs = makeDatabaseFileSource(path);
+    auto region = createRegion(*dbfs, refreshLiveDefinition);
+
+    dbfs->setOfflineRegionDownloadState(region, OfflineRegionDownloadState::Active);
+
+    // Wait until the queued activation has run and the region reports Active. The network response
+    // cannot complete before the run loop runs, so the region stays active during the refresh.
+    std::promise<OfflineRegionStatus> activeStatus;
+    dbfs->getOfflineRegionStatus(region, [&](expected<OfflineRegionStatus, std::exception_ptr> status) {
+        if (status) {
+            activeStatus.set_value(*status);
+        } else {
+            activeStatus.set_exception(status.error());
+        }
+    });
+    ASSERT_EQ(OfflineRegionDownloadState::Active, activeStatus.get_future().get().downloadState);
+
+    auto error = refreshRegion(*dbfs, region, refreshTargetDefinition);
+    ASSERT_TRUE(error);
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::runtime_error& ex) {
+        EXPECT_NE(std::string(ex.what()).find("active"), std::string::npos);
+    } catch (...) {
+        FAIL() << "unexpected refresh error type";
+    }
+
+    dbfs->setOfflineRegionDownloadState(region, OfflineRegionDownloadState::Inactive);
+    dbfs.reset();
+    std::remove(path.c_str());
+    std::remove((path + "-journal").c_str());
+    std::remove((path + "-wal").c_str());
+}
+
+TEST(DatabaseFileSource, RefreshKeepsObserverOnCachedDownload) {
+    const std::string path = "test/fixtures/offline_database/refresh_observer.db";
+    auto dbfs = makeDatabaseFileSource(path);
+    auto region = createRegion(*dbfs, refreshLiveDefinition);
+
+    auto observer = std::make_unique<RefreshStatusObserver>();
+    auto* observerPtr = observer.get();
+    dbfs->setOfflineRegionObserver(region, std::move(observer));
+
+    // Refreshing an inactive region re-targets its cached download. The observer has to stay
+    // attached to the same download and receive later status changes.
+    auto error = refreshRegion(*dbfs, region, refreshTargetDefinition);
+    ASSERT_EQ(nullptr, error);
+
+    dbfs->setOfflineRegionDownloadState(region, OfflineRegionDownloadState::Active);
+    auto activeFuture = observerPtr->activePromise.get_future();
+    ASSERT_EQ(std::future_status::ready, activeFuture.wait_for(std::chrono::seconds(2)));
+    activeFuture.get();
+    EXPECT_EQ(static_cast<int>(OfflineRegionDownloadState::Active), observerPtr->lastState.load());
+
+    dbfs->setOfflineRegionDownloadState(region, OfflineRegionDownloadState::Inactive);
+    dbfs.reset();
+    std::remove(path.c_str());
+    std::remove((path + "-journal").c_str());
+    std::remove((path + "-wal").c_str());
 }

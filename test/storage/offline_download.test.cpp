@@ -393,6 +393,131 @@ TEST(OfflineDownload, RefreshResumeRevalidatesChangedTileJSON) {
     EXPECT_TRUE(test.db.isRegionResourceRefreshed(region->getID(), newTile, 2));
 }
 
+TEST(OfflineDownload, RefreshResumeKeepsGenerationWhenTileJSONNotModified) {
+    OfflineTest test;
+    auto region = test.createRegion();
+    ASSERT_TRUE(region);
+
+    const OfflineTilePyramidRegionDefinition definition{
+        "http://127.0.0.1:3000/style.json", LatLngBounds::world(), 0.0, 0.0, 1.0, true};
+    ASSERT_TRUE(test.db.refreshRegion(region->getID(), definition) == nullptr);
+
+    const std::string styleData = R"({"version":8,"sources":{"water":{"type":"vector","url":"http://127.0.0.1:3000/tiles.json"}},"layers":[{"id":"fill","type":"fill","source":"water","source-layer":"water"}]})";
+    const std::string tilesData = R"({"tilejson":"2.0.0","tiles":["http://127.0.0.1:3000/old/{z}-{x}-{y}.vector.pbf"],"minzoom":0,"maxzoom":0})";
+
+    auto dataResponse = [](const std::string& data) {
+        Response response;
+        response.data = std::make_shared<std::string>(data);
+        return response;
+    };
+
+    const Resource style = Resource::style("http://127.0.0.1:3000/style.json");
+    const Resource source = Resource::source("http://127.0.0.1:3000/tiles.json");
+    const Resource oldTile = Resource::tile(
+        "http://127.0.0.1:3000/old/{z}-{x}-{y}.vector.pbf", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+
+    test.db.putRegionResource(region->getID(), style, dataResponse(styleData));
+    test.db.putRegionResource(region->getID(), source, dataResponse(tilesData));
+    test.db.putRegionResource(region->getID(), oldTile, dataResponse("old tile"));
+
+    bool requestedSource = false;
+    bool requestedTile = false;
+    test.fileSource.styleResponse = [&](const Resource&) { return dataResponse(styleData); };
+    test.fileSource.sourceResponse = [&](const Resource&) {
+        requestedSource = true;
+        Response response;
+        response.notModified = true;
+        return response;
+    };
+    test.fileSource.tileResponse = [&](const Resource&) {
+        requestedTile = true;
+        return dataResponse("tile");
+    };
+
+    OfflineDownload download(region->getID(), definition, test.db, test.fileSource);
+
+    auto observer = std::make_unique<MockObserver>();
+    observer->statusChangedFn = [&](OfflineRegionStatus status) {
+        if (status.complete() && status.downloadState == OfflineRegionDownloadState::Inactive) {
+            test.loop.stop();
+        }
+    };
+
+    download.setObserver(std::move(observer));
+    download.setState(OfflineRegionDownloadState::Active);
+
+    test.loop.run();
+
+    // A 304 for the revalidated TileJSON keeps the generation, so the tile from the interrupted
+    // run is still skipped.
+    EXPECT_TRUE(requestedSource);
+    EXPECT_FALSE(requestedTile);
+    EXPECT_TRUE(test.db.isRegionResourceRefreshed(region->getID(), source, 1));
+    EXPECT_TRUE(test.db.isRegionResourceRefreshed(region->getID(), oldTile, 1));
+}
+
+TEST(OfflineDownload, RefreshResumeAfterRestartKeepsLiveDefinitionUntilPromotion) {
+    OfflineTest test;
+    const OfflineTilePyramidRegionDefinition liveDefinition{
+        "http://127.0.0.1:3000/style_live.json", LatLngBounds::world(), 0.0, 0.0, 1.0, false};
+    const OfflineTilePyramidRegionDefinition targetDefinition{
+        "http://127.0.0.1:3000/style_next.json", LatLngBounds::world(), 0.0, 0.0, 1.0, false};
+
+    auto region = test.db.createRegion(liveDefinition, {});
+    ASSERT_TRUE(region);
+    ASSERT_TRUE(test.db.refreshRegion(region->getID(), targetDefinition) == nullptr);
+
+    // Simulate a process death after the first run stored the target style and its tile.
+    const OfflineRegionDefinition downloadDefinition =
+        test.db.getRegionDownloadDefinition(region->getID()).value();
+    const Resource style = Resource::style("http://127.0.0.1:3000/style_next.json");
+    const Resource tile = Resource::tile(
+        "http://127.0.0.1:3000/{z}-{x}-{y}.vector.pbf", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+    test.db.putRegionResource(region->getID(), style, test.response("inline_source.style.json"));
+    test.db.putRegionResource(region->getID(), tile, test.response("0-0-0.vector.pbf"));
+
+    bool requestedStyle = false;
+    bool requestedTile = false;
+    test.fileSource.styleResponse = [&](const Resource&) {
+        requestedStyle = true;
+        return test.response("inline_source.style.json");
+    };
+    test.fileSource.tileResponse = [&](const Resource&) {
+        requestedTile = true;
+        return test.response("0-0-0.vector.pbf");
+    };
+
+    OfflineDownload download(region->getID(), downloadDefinition, test.db, test.fileSource);
+
+    auto styleURL = [](const OfflineRegionDefinition& definition) {
+        return std::visit([](const auto& def) { return def.styleURL; }, definition);
+    };
+    auto observer = std::make_unique<MockObserver>();
+    observer->statusChangedFn = [&](OfflineRegionStatus status) {
+        if (status.complete() && status.downloadState == OfflineRegionDownloadState::Active) {
+            // The live definition is still the old one while the refresh runs.
+            EXPECT_EQ("http://127.0.0.1:3000/style_live.json",
+                      styleURL(test.db.getRegionDefinition(region->getID()).value()));
+        }
+        if (status.complete() && status.downloadState == OfflineRegionDownloadState::Inactive) {
+            EXPECT_EQ("http://127.0.0.1:3000/style_next.json",
+                      styleURL(test.db.getRegionDefinition(region->getID()).value()));
+            test.loop.stop();
+        }
+    };
+
+    download.setObserver(std::move(observer));
+    download.setState(OfflineRegionDownloadState::Active);
+
+    test.loop.run();
+
+    EXPECT_TRUE(requestedStyle);
+    EXPECT_FALSE(requestedTile);
+    EXPECT_FALSE(test.db.getRegionRefresh(region->getID()));
+    EXPECT_EQ("http://127.0.0.1:3000/style_next.json",
+              styleURL(test.db.getRegionDefinition(region->getID()).value()));
+}
+
 TEST(OfflineDownload, RefreshPromotesPendingDefinitionOnlyOnCompletion) {
     OfflineTest test;
     const OfflineTilePyramidRegionDefinition liveDefinition{
@@ -423,6 +548,11 @@ TEST(OfflineDownload, RefreshPromotesPendingDefinitionOnlyOnCompletion) {
 
     auto observer = std::make_unique<MockObserver>();
     observer->statusChangedFn = [&](OfflineRegionStatus status) {
+        if (status.complete() && status.downloadState == OfflineRegionDownloadState::Active) {
+            // The live definition is not promoted before the refresh has completed.
+            EXPECT_EQ("http://127.0.0.1:3000/style_live.json",
+                      styleURL(test.db.getRegionDefinition(region->getID()).value()));
+        }
         if (status.complete() && status.downloadState == OfflineRegionDownloadState::Inactive) {
             test.loop.stop();
         }
@@ -436,6 +566,77 @@ TEST(OfflineDownload, RefreshPromotesPendingDefinitionOnlyOnCompletion) {
     EXPECT_FALSE(test.db.getRegionRefresh(region->getID()));
     EXPECT_EQ("http://127.0.0.1:3000/style_next.json",
               styleURL(test.db.getRegionDefinition(region->getID()).value()));
+}
+
+TEST(OfflineDownload, RefreshResumeRestartsExpiredGeneration) {
+    const std::string path = "test/fixtures/offline_download/expired_refresh.db";
+    util::deleteFile(path);
+    util::deleteFile(path + "-journal");
+    util::deleteFile(path + "-wal");
+
+    const OfflineTilePyramidRegionDefinition definition{
+        "http://127.0.0.1:3000/style.json", LatLngBounds::world(), 0.0, 0.0, 1.0, true};
+    const Resource style = Resource::style("http://127.0.0.1:3000/style.json");
+    const Resource tile = Resource::tile(
+        "http://127.0.0.1:3000/{z}-{x}-{y}.vector.pbf", 1.0, 0, 0, 0, Tileset::Scheme::XYZ);
+
+    auto response = [](const char* file) {
+        Response result;
+        result.data = std::make_shared<std::string>(util::read_file(std::string("test/fixtures/offline_download/") + file));
+        return result;
+    };
+
+    int64_t regionID;
+    {
+        OfflineDatabase db(path, TileServerOptions::MapTilerConfiguration());
+        auto region = db.createRegion(definition, {});
+        ASSERT_TRUE(region);
+        regionID = region->getID();
+        ASSERT_TRUE(db.refreshRegion(regionID, definition) == nullptr);
+        db.putRegionResource(regionID, style, response("inline_source.style.json"));
+        db.putRegionResource(regionID, tile, response("0-0-0.vector.pbf"));
+        ASSERT_TRUE(db.isRegionResourceRefreshed(regionID, tile, 1));
+    }
+
+    {
+        // Age the interrupted generation past the six-month lifetime.
+        mapbox::sqlite::Database raw = mapbox::sqlite::Database::open(path, mapbox::sqlite::ReadWriteCreate);
+        raw.setBusyTimeout(Milliseconds(1000));
+        raw.exec("UPDATE regions SET refresh_generation_at = refresh_generation_at - " +
+                 std::to_string(Seconds(60 * 60 * 24 * 200).count()));
+    }
+
+    OfflineTest test(path);
+    bool requestedTile = false;
+    test.fileSource.styleResponse = [&](const Resource&) { return response("inline_source.style.json"); };
+    test.fileSource.tileResponse = [&](const Resource&) {
+        requestedTile = true;
+        return response("0-0-0.vector.pbf");
+    };
+
+    OfflineDownload download(regionID, definition, test.db, test.fileSource);
+
+    auto observer = std::make_unique<MockObserver>();
+    observer->statusChangedFn = [&](OfflineRegionStatus status) {
+        if (status.complete() && status.downloadState == OfflineRegionDownloadState::Inactive) {
+            test.loop.stop();
+        }
+    };
+
+    download.setObserver(std::move(observer));
+    download.setState(OfflineRegionDownloadState::Active);
+
+    test.loop.run();
+
+    // Resuming an expired generation has to fetch the tile again although it was current in the
+    // interrupted generation.
+    EXPECT_TRUE(requestedTile);
+    EXPECT_TRUE(test.db.isRegionResourceRefreshed(regionID, tile, 2));
+    EXPECT_FALSE(test.db.isRegionResourceRefreshed(regionID, tile, 1));
+
+    util::deleteFile(path);
+    util::deleteFile(path + "-journal");
+    util::deleteFile(path + "-wal");
 }
 
 TEST(OfflineDownload, RefreshMissingStyleKeepsLiveDefinitionAndMarker) {

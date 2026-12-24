@@ -1203,6 +1203,35 @@ TEST(OfflineDatabase, TEST_REQUIRES_WRITE(MigrateFromV8Schema)) {
     EXPECT_EQ(1, db.getRegionRefreshGeneration(regionID));
 }
 
+TEST(OfflineDatabase, TEST_REQUIRES_WRITE(RefreshPromotionPersistsAcrossReopen)) {
+    deleteDatabaseFiles();
+
+    OfflineTilePyramidRegionDefinition liveDefinition{
+        "maptiler://maps/style", LatLngBounds::hull({1, 2}, {3, 4}), 5, 6, 2.0, true};
+    OfflineTilePyramidRegionDefinition targetDefinition{
+        "maptiler://maps/style_next", LatLngBounds::hull({1, 2}, {3, 4}), 5, 6, 2.0, true};
+    int64_t regionID;
+    {
+        OfflineDatabase db(filename, fixture::tileServerOptions);
+        auto region = db.createRegion(liveDefinition, OfflineRegionMetadata{{1, 2, 3}});
+        ASSERT_TRUE(region);
+        regionID = region->getID();
+        EXPECT_TRUE(db.refreshRegion(regionID, targetDefinition) == nullptr);
+        EXPECT_TRUE(db.clearRegionRefresh(regionID) == nullptr);
+    }
+
+    OfflineDatabase db(filename, fixture::tileServerOptions);
+    EXPECT_FALSE(db.getRegionRefresh(regionID));
+    EXPECT_EQ("maptiler://maps/style_next",
+              std::visit([](const auto& def) { return def.styleURL; }, db.getRegionDefinition(regionID).value()));
+    EXPECT_EQ("maptiler://maps/style_next",
+              std::visit([](const auto& def) { return def.styleURL; }, db.getRegionDownloadDefinition(regionID).value()));
+
+    // A later refresh starts from the promoted definition and allocates the next generation.
+    EXPECT_TRUE(db.refreshRegion(regionID, targetDefinition) == nullptr);
+    EXPECT_EQ(2, db.getRegionRefreshGeneration(regionID));
+}
+
 TEST(OfflineDatabase, TEST_REQUIRES_WRITE(ClearAmbientCache)) {
     FixtureLog log;
     deleteDatabaseFiles();
